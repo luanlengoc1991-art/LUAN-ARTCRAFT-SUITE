@@ -12,7 +12,8 @@
 //!
 //! Only views at [`MAX_SCALE`] or below are approximated: 1:1 and closer previews are exact, and
 //! so are exports, thumbnails and every other render. Whatever LOD can't approximate faithfully
-//! (image paints, masks) takes the exact path at any scale.
+//! (image paints, masks) takes the exact path at any scale, except that previews draw a large image
+//! shown smaller than its pixels from a smaller copy ([`crate::images::shown`]).
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
 use figcraft_doc::{Document, ListStyle, Node, NodeKind, StrokeAlign, TextAutoResize, TextData};
@@ -60,18 +61,50 @@ fn text_paints<'a>(n: &'a Node, t: &'a TextData) -> impl Iterator<Item = &'a Pai
 /// Whether the subtree of `n` can be splatted: no image or pattern paints (their colours aren't known
 /// without sampling them) and no masks (which change what their siblings show).
 pub fn splattable(doc: &Document, n: &Node, depth: usize) -> bool {
+    splattable_within(doc, n, depth, None).0
+}
+
+/// [`splattable`], kept in and read from `memo` when there is one (layers with children only).
+/// Also returns how many levels the walk went down, or `None` when the nesting cap decided it: such
+/// answers depend on the depth they were asked at and aren't kept, and kept answers are read only
+/// where their levels still fit under the cap.
+pub(crate) fn splattable_within<'a>(doc: &'a Document, n: &Node, depth: usize, memo: Option<&crate::draw::Bounds<'a>>) -> (bool, Option<usize>) {
     if depth > MAX_DEPTH {
-        return false;
+        return (false, None);
+    }
+    let memo = memo.filter(|_| !n.children.is_empty());
+    if let Some((ok, levels)) = memo.and_then(|m| m.splat.borrow().get(&n.id).copied())
+        && depth + levels <= MAX_DEPTH
+    {
+        return (ok, Some(levels));
+    }
+    if matches!(&n.kind, NodeKind::Vector { network } if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())) {
+        return (false, Some(0));
     }
     let image = |p: &Paint| p.visible && matches!(p.kind, PaintKind::Image(_) | PaintKind::Pattern(_));
     let own = match &n.kind {
         NodeKind::Text(t) => text_paints(n, t).any(image),
         _ => n.fills.iter().any(image),
     };
-    if own || n.strokes.iter().any(image) {
-        return false;
+    let (mut ok, mut below) = (!(own || n.strokes.iter().any(image)), Some(0));
+    if ok {
+        for c in n.children.iter().filter_map(|c| memo.map_or_else(|| doc.node(*c), |m| m.node(doc, *c))).filter(|c| c.visible) {
+            if c.is_mask {
+                ok = false;
+                break;
+            }
+            let (c_ok, c_levels) = splattable_within(doc, c, depth + 1, memo);
+            below = below.zip(c_levels).map(|(b, l)| b.max(l + 1));
+            if !c_ok {
+                ok = false;
+                break;
+            }
+        }
     }
-    n.children.iter().filter_map(|c| doc.node(*c)).filter(|c| c.visible).all(|c| !c.is_mask && splattable(doc, c, depth + 1))
+    if let (Some(m), Some(l)) = (memo, below) {
+        m.splat.borrow_mut().insert(n.id, (ok, l));
+    }
+    (ok, below)
 }
 
 /// A paint's average colour as straight RGBA (alpha times the paint's opacity); `None` for
@@ -106,10 +139,16 @@ fn fill_share(n: &Node) -> f32 {
         NodeKind::Polygon { .. } => 0.6,
         NodeKind::Star { .. } | NodeKind::Vector { .. } | NodeKind::BooleanOp { .. } => 0.5,
         _ => {
-            // Rounded corners cut (4 − π) r² from the box.
-            let r = (n.corners.radii.iter().sum::<f64>() / 4.0).clamp(0.0, w.min(h) / 2.0);
+            use figcraft_geom::CornerStyle;
+            let cut = match n.corners.style {
+                CornerStyle::Round => 1.0 - std::f64::consts::FRAC_PI_4,
+                CornerStyle::Chamfer => 0.5,
+                CornerStyle::Concave => std::f64::consts::FRAC_PI_4,
+                CornerStyle::Notch => 1.0,
+            };
+            let squared_radii: f64 = n.corners.radii.iter().map(|r| r.clamp(0.0, w.min(h) / 2.0).powi(2)).sum();
             let area = w * h;
-            if area > 0.0 { (1.0 - (4.0 - std::f64::consts::PI) * r * r / area).clamp(0.0, 1.0) as f32 } else { 1.0 }
+            if area > 0.0 { (1.0 - cut * squared_radii / area).clamp(0.0, 1.0) as f32 } else { 1.0 }
         }
     }
 }
@@ -170,6 +209,8 @@ pub fn splat_fills(pix: &mut Pixmap, n: &Node, xf: Affine) -> bool {
 /// Splat node `n` (whose transform is already in `xf`) and its subtree onto `pix`. `clip` is the
 /// device rectangle clipping frames above leave visible; `alpha` the opacity they multiply in.
 pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Option<Rect>, alpha: f32, depth: usize) {
+    let toned = crate::draw::toned(ctx, n);
+    let n = toned.as_deref().unwrap_or(n);
     if depth > 256 || ctx.skip.contains(&n.id) || !n.visible || n.is_mask {
         return;
     }
@@ -199,7 +240,7 @@ pub fn splat_subtree(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, clip: Op
         } else {
             clip
         };
-        for c in n.paint_order().filter_map(|c| ctx.doc.node(c)) {
+        for c in n.paint_order().filter_map(|c| ctx.bounds.node(ctx.doc, c)) {
             splat_subtree(ctx, pix, c, xf * c.transform, clip, alpha, depth + 1);
         }
     }

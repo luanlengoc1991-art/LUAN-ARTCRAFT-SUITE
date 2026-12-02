@@ -30,7 +30,32 @@ fn nested() -> VectorNetwork {
 }
 
 fn region(loops: Vec<Vec<usize>>, winding: WindingRule) -> Region {
-    Region { loops, winding }
+    Region { loops, winding, fills: None, ..Default::default() }
+}
+
+#[test]
+fn region_fills_default_to_inheritance_and_keep_explicit_empty() {
+    let legacy: Region = serde_json::from_value(serde_json::json!({"loops": []})).unwrap();
+    assert_eq!(legacy.fills, None);
+    let empty = Region { fills: Some(Vec::new()), ..legacy };
+    let value = serde_json::to_value(empty).unwrap();
+    assert!(value["fills"].as_array().is_some_and(Vec::is_empty));
+    let inherited = serde_json::to_value(region(Vec::new(), WindingRule::NonZero)).unwrap();
+    assert!(inherited.get("fills").is_none());
+}
+
+#[test]
+fn region_paint_space_roundtrips_and_rejects_nonfinite_inverse() {
+    use crate::RegionPaintSpace;
+    use figcraft_geom::Affine;
+    let mut r = region(Vec::new(), WindingRule::EvenOdd);
+    assert_eq!(r.paint_frame(100.0, 40.0), (100.0, 40.0, Affine::IDENTITY));
+    r.paint_space = Some(RegionPaintSpace { width: 30.0, height: 20.0, transform: Affine::translate((4.0, 8.0)) });
+    let decoded: Region = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+    assert_eq!(decoded, r);
+    assert_eq!(decoded.paint_frame(100.0, 40.0), (30.0, 20.0, Affine::translate((4.0, 8.0))));
+    r.paint_space.as_mut().unwrap().transform = Affine::scale_non_uniform(1e-320, 1.0);
+    assert_eq!(r.paint_frame(100.0, 40.0), (100.0, 40.0, Affine::IDENTITY));
 }
 
 fn p(x: f64, y: f64) -> Point {
@@ -149,6 +174,28 @@ fn a_loop_that_does_not_close_is_closed_implicitly() {
 }
 
 #[test]
+fn missing_segments_are_skipped_wherever_they_sit_in_a_loop() {
+    use figcraft_geom::Shape;
+    let mut n = VectorNetwork::default();
+    square(&mut n, 0.0, 0.0, 200.0);
+    n.regions = vec![region(vec![vec![0, 1, 2]], WindingRule::NonZero)];
+    let control = n.region_path(0).unwrap();
+    let control_walk = n.loop_walk(&[0, 1, 2]);
+    for lp in [vec![99, 0, 1, 2], vec![0, 99, 1, 2], vec![99, 98, 0, 1, 2]] {
+        n.regions = vec![region(vec![lp.clone()], WindingRule::NonZero)];
+        assert_eq!(n.loop_walk(&lp), control_walk, "{lp:?}");
+        assert_eq!(n.region_at(p(100.0, 100.0)), Some(0), "{lp:?}");
+        assert!(n.region_contains(0, p(100.0, 100.0)), "{lp:?}");
+        let path = n.region_path(0).unwrap();
+        assert_eq!(path.elements().len(), control.elements().len(), "{lp:?}");
+        assert!((path.area().abs() - control.area().abs()).abs() < 1e-6, "{lp:?}");
+    }
+    n.regions = vec![region(vec![vec![99]], WindingRule::NonZero)];
+    assert!(n.region_path(0).is_none());
+    assert!(!n.region_contains(0, p(100.0, 100.0)));
+}
+
+#[test]
 fn a_regions_points_are_listed_once() {
     let mut n = nested();
     n.regions = vec![region(vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], WindingRule::NonZero)];
@@ -184,6 +231,19 @@ fn empty_and_damaged_networks_have_no_regions_and_never_panic() {
     for q in [p(f64::NAN, 0.0), p(f64::INFINITY, 1.0), p(1e300, -1e300)] {
         let _ = n.region_at(q);
     }
+}
+
+#[test]
+fn region_points_leave_out_segment_ends_that_do_not_exist() {
+    let mut n = VectorNetwork::default();
+    let ring = square(&mut n, 0.0, 0.0, 100.0);
+    n.regions = vec![region(vec![ring], WindingRule::NonZero)];
+    assert_eq!(n.region_points(0), vec![0, 1, 2, 3]);
+    n.segments[3] = Segment::line(3, 9);
+    assert_eq!(n.region_points(0), vec![0, 1, 2, 3]);
+    assert!(n.region_path(0).is_some());
+    n.regions = vec![region(vec![vec![99]], WindingRule::NonZero)];
+    assert!(n.region_points(0).is_empty());
 }
 
 #[test]
