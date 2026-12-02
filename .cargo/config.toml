@@ -81,3 +81,35 @@ replace-with = "vg-craft-libs-d27646a5f7c8"
 
 [source."vg-craft-libs-d27646a5f7c8"]
 directory = "vendor/git/craft-libs-d27646a5f7c8"
+
+[source."git+https://github.com/storytold/craft-libs?rev=8945bdb09b36245a1d442438ce8876377ef430d0"]
+git = "https://github.com/storytold/craft-libs"
+rev = "8945bdb09b36245a1d442438ce8876377ef430d0"
+replace-with = "vg-craft-libs-8945bdb09b36"
+
+[source."vg-craft-libs-8945bdb09b36"]
+directory = "vendor/git/craft-libs-8945bdb09b36"
+
+[source."git+https://github.com/storytold/craft-libs?rev=b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"]
+git = "https://github.com/storytold/craft-libs"
+rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+replace-with = "vg-craft-libs-b2d2a1e948c4"
+
+[source."vg-craft-libs-b2d2a1e948c4"]
+directory = "vendor/git/craft-libs-b2d2a1e948c4"
+
+[source."git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a"]
+git = "https://github.com/storytold/egui.git"
+rev = "6d518fc799681571963842f95b55a6b68431b15a"
+replace-with = "vg-egui-6d518fc79968"
+
+[source."vg-egui-6d518fc79968"]
+directory = "vendor/git/egui-6d518fc79968"
+
+[source."git+https://github.com/storytold/winit.git?rev=a517b3846ee8457d84ee4975110bfda6797c44dc"]
+git = "https://github.com/storytold/winit.git"
+rev = "a517b3846ee8457d84ee4975110bfda6797c44dc"
+replace-with = "vg-winit-a517b3846ee8"
+
+[source."vg-winit-a517b3846ee8"]
+directory = "vendor/git/winit-a517b3846ee8"
