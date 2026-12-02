@@ -276,7 +276,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/designcraft.git",
         "branch": "main",
-        "importedCommit": "11a51d5b665aec8d6e675bd107a8a01514f10d00",
+        "importedCommit": "31e26977dfc5d2bc3e35380386a37ff9727662bf",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -287,7 +287,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.8.0",
+      "version": "0.22.0",
       "build": {
         "buildByDefault": false,
         "packages": [
