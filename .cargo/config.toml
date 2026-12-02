@@ -113,3 +113,51 @@ replace-with = "vg-winit-a517b3846ee8"
 
 [source."vg-winit-a517b3846ee8"]
 directory = "vendor/git/winit-a517b3846ee8"
+
+[source."git+https://github.com/storytold/craft-libs?rev=0be123b5f29cd203a2beba10277c8c539ce528b4"]
+git = "https://github.com/storytold/craft-libs"
+rev = "0be123b5f29cd203a2beba10277c8c539ce528b4"
+replace-with = "vg-craft-libs-0be123b5f29c"
+
+[source."vg-craft-libs-0be123b5f29c"]
+directory = "vendor/git/craft-libs-0be123b5f29c"
+
+[source."git+https://github.com/storytold/egui.git?rev=14c39fed181756be6f357c284354e0ab55b64443"]
+git = "https://github.com/storytold/egui.git"
+rev = "14c39fed181756be6f357c284354e0ab55b64443"
+replace-with = "vg-egui-14c39fed1817"
+
+[source."vg-egui-14c39fed1817"]
+directory = "vendor/git/egui-14c39fed1817"
+
+[source."git+https://github.com/storytold/indd-utils?rev=7f3060e5bce78d21ea70e0d5eacb96edce15dfbe"]
+git = "https://github.com/storytold/indd-utils"
+rev = "7f3060e5bce78d21ea70e0d5eacb96edce15dfbe"
+replace-with = "vg-indd-utils-7f3060e5bce7"
+
+[source."vg-indd-utils-7f3060e5bce7"]
+directory = "vendor/git/indd-utils-7f3060e5bce7"
+
+[source."git+https://github.com/storytold/vectorcraft.git?rev=6b3a6b8788ebcb420d69449199cbdf323888d27e"]
+git = "https://github.com/storytold/vectorcraft.git"
+rev = "6b3a6b8788ebcb420d69449199cbdf323888d27e"
+replace-with = "vg-vectorcraft-6b3a6b8788eb"
+
+[source."vg-vectorcraft-6b3a6b8788eb"]
+directory = "vendor/git/vectorcraft-6b3a6b8788eb"
+
+[source."git+https://github.com/storytold/winprint.rs?rev=64e7afd4d1483512385012c340ecaaaf0f3beb7f"]
+git = "https://github.com/storytold/winprint.rs"
+rev = "64e7afd4d1483512385012c340ecaaaf0f3beb7f"
+replace-with = "vg-winprint.rs-64e7afd4d148"
+
+[source."vg-winprint.rs-64e7afd4d148"]
+directory = "vendor/git/winprint.rs-64e7afd4d148"
+
+[source."git+https://github.com/storytold/winprint.rs?rev=8ae097ef941b432b0e7671b1ec3a506800e65e57"]
+git = "https://github.com/storytold/winprint.rs"
+rev = "8ae097ef941b432b0e7671b1ec3a506800e65e57"
+replace-with = "vg-winprint.rs-8ae097ef941b"
+
+[source."vg-winprint.rs-8ae097ef941b"]
+directory = "vendor/git/winprint.rs-8ae097ef941b"
