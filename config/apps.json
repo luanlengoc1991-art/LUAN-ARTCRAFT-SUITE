@@ -451,7 +451,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/deckcraft.git",
         "branch": "main",
-        "importedCommit": "d78e657e4cb1e490ceb5445785c052d9cf5ad963",
+        "importedCommit": "e7b67fb029abd56fbf4af1d66af8646c84c36318",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -461,8 +461,8 @@
         "NOTICE"
       ],
       "language": "Rust",
-      "rustVersion": "1.90",
-      "version": "0.7.0",
+      "rustVersion": "1.95",
+      "version": "0.20.0",
       "build": {
         "buildByDefault": false,
         "packages": [
