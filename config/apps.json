@@ -409,7 +409,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/soundcraft.git",
         "branch": "main",
-        "importedCommit": "3a28a657692c1b98b28c276d8f61df9471074f0f",
+        "importedCommit": "bf69b6aa25984460d6535f02c8ce14b3164f6040",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -419,8 +419,8 @@
         "NOTICE"
       ],
       "language": "Rust",
-      "rustVersion": "1.90",
-      "version": "0.7.0",
+      "rustVersion": "1.95",
+      "version": "0.21.0",
       "build": {
         "buildByDefault": false,
         "packages": [
