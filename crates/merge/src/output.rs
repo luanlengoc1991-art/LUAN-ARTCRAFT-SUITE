@@ -4,8 +4,9 @@
 //! - Pixel values are scaled so the brightest pixel sits just below 1.0 (the white level); the
 //!   scale is carried in `BaselineExposure`, so a default rendering looks like the reference frame.
 //! - Raw sources: the reference frame's DNG colour tags (`ColorMatrix*`, `ForwardMatrix*`,
-//!   `CameraCalibration*`, `AsShotNeutral`, illuminants) are carried over unchanged — the data is
-//!   still camera RGB.
+//!   `CameraCalibration*`, `AsShotNeutral`, illuminants) are carried over — the data is still camera
+//!   RGB. A raw with its white balance only in vendor multipliers (CR2, NEF…) has none of its own: the
+//!   result's `AsShotNeutral` comes from the frames' multipliers ([`FrameColor::set_as_shot_multipliers`]).
 //! - Other sources: the "camera" is the file's linear RGB space; `ColorMatrix1` = XYZ(D65) → RGB,
 //!   `ForwardMatrix1` = RGB → XYZ(D50), `AsShotNeutral` = (1, 1, 1).
 //! - Lens corrections (an HDR merge's: the reference frame's, [`crate::Frame::lens`]) go in `OpcodeList3`, where the
@@ -27,7 +28,7 @@ pub enum DngSamples {
     Half,
     /// 32-bit floating point, Deflate + floating-point predictor.
     Float,
-    /// 16-bit integer, Deflate + horizontal predictor (panoramas of normal-range photos).
+    /// 16-bit integer, lossless JPEG tiles (panoramas of normal-range photos).
     U16,
 }
 
@@ -111,10 +112,17 @@ pub fn write_linear_dng(
         color: cd,
         wb_multipliers: None,
         linearized: false,
+        pixel_aspect: 1.0,
         opcodes: OpcodeLists { list3: lens.to_vec(), ..Default::default() },
         metadata: meta,
+        lens_metadata: Default::default(),
     };
-    let compression = DngCompression::Deflate { tile: 256, half: samples == DngSamples::Half };
+    // Common raw readers accept Deflate only for floating-point data, so integer data uses lossless JPEG.
+    let compression = match samples {
+        DngSamples::U16 => DngCompression::Lj92 { tile: 256 },
+        DngSamples::Half => DngCompression::Deflate { tile: 256, half: true },
+        DngSamples::Float => DngCompression::Deflate { tile: 256, half: false },
+    };
     lightcraft_raw::write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).map_err(|e| MergeError::Output(e.to_string()))
 }
 
@@ -150,6 +158,8 @@ mod tests {
             assert!((red[c] / k - want[c]).abs() < 5e-3, "{red:?} vs {want:?}");
         }
         let u16 = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[]).unwrap();
-        assert!(lightcraft_raw::decode(&u16).is_ok());
+        let raw16 = lightcraft_raw::decode(&u16).unwrap();
+        assert_eq!((raw16.width, raw16.height, raw16.cpp), (80, 60, 3));
+        assert!(matches!(raw16.data, lightcraft_raw::RawData::U16(_)));
     }
 }
