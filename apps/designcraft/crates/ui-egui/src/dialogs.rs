@@ -1,17 +1,64 @@
 //! Modal dialogs. Each dialog keeps its fields in a JSON map so the control channel can set them
 //! (`ui.dialog.set {field, value}`) and confirm them (`ui.dialog.confirm`) like a user would.
 
+use designcraft_doc::SpreadRef;
 use designcraft_geom::{Unit, format_measure, units::parse_measure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::DesignApp;
-use crate::theme::semibold;
+use crate::app::file_dialogs::{Bound, with_path};
+
+mod cell_options_form;
+pub(crate) mod char_sections;
+mod color_forms;
+mod command_form;
+pub(crate) mod document_forms;
+pub(crate) mod export_forms;
+pub(crate) mod find_forms;
+pub(crate) mod frame_forms;
+pub(crate) mod framework;
+pub(crate) mod import_forms;
+mod layout_forms;
+mod options;
+pub(crate) mod paragraph_forms;
+mod preferences;
+mod special_forms;
+mod style_cjk;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(test)]
+mod successor_dialog_tests;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(test)]
+mod successor_find_tests;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(test)]
+mod successor_pending_tests;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(test)]
+mod successor_tests;
+mod table_forms;
+#[cfg(test)]
+pub(crate) mod table_layout_kit;
+pub(crate) mod text_forms;
+pub use options::{open_color_group_options, open_layer_options, open_swatch_options};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Dialog {
     pub id: String,
     pub fields: Map<String, Value>,
+    /// The document's ruler unit: what a bare number such as `12` means in a measurement field.
+    /// Set from the active document when the dialog is shown or confirmed (picas without one).
+    #[serde(skip)]
+    pub unit: Unit,
+    /// The vertical ruler unit, for a dialog with a height field (the Rectangle dialog): kept
+    /// from when it opened, so a bare `50` means what it did then. `None` falls back to `unit`.
+    #[serde(skip)]
+    pub vertical_unit: Option<Unit>,
+    /// The document contents the dialog opened with (Diagonal Lines), held while it is open: an
+    /// edit replaces them, so a dialog whose document holds other contents knows it was edited.
+    #[serde(skip)]
+    pub contents: Option<std::sync::Arc<designcraft_doc::Document>>,
 }
 
 impl Dialog {
@@ -21,13 +68,14 @@ impl Dialog {
             _ => Map::new(),
         };
         let defaults = match id {
-            "newDocument" => {
-                json!({"preset": "Letter", "width": "51p0", "height": "66p0", "pages": 1, "facingPages": true, "columns": 1, "gutter": "1p0",
-                "marginTop": "3p0", "marginBottom": "3p0", "marginInside": "3p0", "marginOutside": "3p0", "bleed": "0p0", "primaryTextFrame": false})
-            }
+            "newDocument" => crate::new_document::defaults(),
+            "contactSheet" => json!({"columns": 3, "rows": 4, "gutter": "6pt", "margin": "36pt"}),
             "goToPage" => json!({"page": "1"}),
+            "epubExport" => json!({"split": false, "mode": "style", "style": designcraft_doc::BASIC_PARAGRAPH, "coverImage": ""}),
             "qrCode" => json!({"type": "url", "content": "https://", "color": "[Black]"}),
             "insertTable" => json!({"bodyRows": 4, "columns": 4, "headerRows": 0, "footerRows": 0}),
+            "convertTextToTable" => json!({"columnSeparator": "tab", "rowSeparator": "paragraph", "columns": 1}),
+            "convertTableToText" => json!({"columnSeparator": "tab", "rowSeparator": "paragraph"}),
             "insertXref" => json!({"linkTo": "paragraph", "style": "", "target": "", "format": ""}),
             "findChange" => json!({"find": "", "change": "", "grep": false, "caseSensitive": false, "wholeWord": false, "scope": "document"}),
             "documentSetup" => json!({}),
@@ -68,26 +116,36 @@ impl Dialog {
         if id == "paragraphStyleOptions" || id == "characterStyleOptions" {
             fields.entry("section".to_string()).or_insert(json!("general"));
         }
-        if id == "frameSize" {
-            for k in ["width", "height"] {
-                if let Some(v) = fields.get(k).and_then(Value::as_f64) {
-                    fields.insert(k.into(), json!(format_measure(v, Unit::Picas)));
-                }
-            }
+        if id == "ruby" {
+            fields.entry("section".to_string()).or_insert(json!("cjk.rubyPlacement"));
         }
-        Dialog { id: id.into(), fields }
+        Dialog { id: id.into(), fields, unit: Unit::Picas, vertical_unit: None, contents: None }
     }
-    fn s(&self, k: &str) -> String {
+    /// Set a field and report a genuine Find domain/mode transition to the caller.
+    pub(crate) fn set_field(&mut self, key: &str, value: Value) -> bool {
+        let before =
+            (self.id == "findChange" && matches!(key, "scope" | "story" | "objectMode")).then(|| (self.b("objectMode"), find_change_params(self)));
+        self.fields.insert(key.into(), value);
+        before.is_some_and(|(object_mode, params)| {
+            object_mode != self.b("objectMode") || !designcraft_engine::cmd::same_find_domain(&params, &find_change_params(self))
+        })
+    }
+
+    pub(crate) fn s(&self, k: &str) -> String {
         match self.fields.get(k) {
             Some(Value::String(s)) => s.clone(),
             Some(v) => v.to_string(),
             None => String::new(),
         }
     }
-    fn m(&self, k: &str) -> Option<f64> {
+    pub(crate) fn m(&self, k: &str) -> Option<f64> {
+        self.m_in(k, self.unit)
+    }
+    /// A measure where a bare number is in `unit`.
+    fn m_in(&self, k: &str, unit: Unit) -> Option<f64> {
         match self.fields.get(k) {
             Some(Value::Number(n)) => n.as_f64(),
-            Some(Value::String(s)) => parse_measure(s, Unit::Picas).ok(),
+            Some(Value::String(s)) => self.exact(k, s, unit).or_else(|| parse_measure(s, unit).ok()),
             _ => None,
         }
     }
@@ -95,14 +153,27 @@ impl Dialog {
     fn pt(&self, k: &str) -> Option<f64> {
         match self.fields.get(k) {
             Some(Value::Number(n)) => n.as_f64(),
-            Some(Value::String(s)) => parse_measure(s, Unit::Points).ok(),
+            Some(Value::String(s)) => self.exact(k, s, self.unit).or_else(|| parse_measure(s, Unit::Points).ok()),
             _ => None,
         }
     }
-    fn b(&self, k: &str) -> bool {
+    /// The points a measure field was committed as, while its text is still what was shown for them: the text is rounded for
+    /// display, so reading the points back from it would lose what the field was given ("3 cm" in picas).
+    fn exact(&self, k: &str, text: &str, unit: Unit) -> Option<f64> {
+        let points = self.fields.get(&format!("_pt.{k}"))?.as_f64()?;
+        (designcraft_geom::format_measure(points, unit) == text).then_some(points)
+    }
+    /// Commits the measure `points` to the field `k`: its text in the document's unit, and the exact points beside it.
+    pub(crate) fn set_measure(&mut self, k: &str, points: f64) -> String {
+        let shown = designcraft_geom::format_measure(points, self.unit);
+        self.fields.insert(k.into(), json!(shown));
+        self.fields.insert(format!("_pt.{k}"), json!(points));
+        shown
+    }
+    pub(crate) fn b(&self, k: &str) -> bool {
         self.fields.get(k).and_then(Value::as_bool).unwrap_or(false)
     }
-    fn n(&self, k: &str) -> Option<f64> {
+    pub(crate) fn n(&self, k: &str) -> Option<f64> {
         match self.fields.get(k) {
             Some(Value::Number(n)) => n.as_f64(),
             Some(Value::String(s)) => s.trim().parse().ok(),
@@ -111,133 +182,373 @@ impl Dialog {
     }
 }
 
-fn text_field(ui: &mut egui::Ui, d: &mut Dialog, key: &str, w: f32) {
-    let mut s = d.s(key);
-    if ui.add(egui::TextEdit::singleline(&mut s).desired_width(w).horizontal_align(egui::Align::Min)).changed() {
-        d.fields.insert(key.into(), Value::String(s));
+/// Insert Pages…, after page `abs` and with that page's parent, as InDesign's.
+pub(crate) fn open_insert_pages(app: &mut DesignApp, abs: usize) {
+    let Some(st) = app.session.active() else { return };
+    let abs = abs.min(st.doc.page_count().saturating_sub(1));
+    let parent = st.doc.page(abs).and_then(|p| p.parent).map_or_else(String::new, |id| id.0.to_string());
+    app.ui.dialog = Some(Dialog::new("insertPages", json!({"count": 1, "insert": "after", "page": abs, "parent": parent})));
+}
+
+/// Separators the Convert dialogs offer by name; anything else typed in the field is the
+/// separator's own characters.
+const SEPARATORS: [(&str, &str); 3] = [("tab", "Tab"), ("comma", "Comma"), ("paragraph", "Paragraph")];
+
+/// The characters a separator field stands for (`table.convertFromText` resolves it the same
+/// way), so "comma" and a typed "," are the same separator.
+fn resolved_separator(v: &str) -> &str {
+    match v {
+        "tab" => "\t",
+        "comma" => ",",
+        "paragraph" => "\n",
+        other => other,
     }
 }
 
-/// Edit › Keyboard Shortcuts: every command and its shortcut; click a shortcut, then press the
-/// new keys (Esc cancels, Backspace clears).
-/// Edit › Spelling › User Dictionary: added words and hyphenation exceptions (applied at once).
-fn user_dictionary(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Hyphenation Exceptions")).font(semibold(12.0)));
-    ui.label(crate::rtl::widget(
-        ui,
-        egui::RichText::new(crate::i18n::tr(
-            &app.ui.language,
-            "Type a word with ~ at each allowed break (ex~am~ple); without ~ the word is never hyphenated.",
-        ))
-        .size(10.5),
-    ));
-    ui.horizontal(|ui| {
-        text_field(ui, d, "word", 200.0);
-        if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Add"))).clicked() {
-            let w = d.s("word");
-            if !w.trim().is_empty() {
-                match app.run("hyphenation.addException", json!({"word": w.trim()})) {
-                    Ok(_) => {
-                        d.fields.insert("word".into(), json!(""));
-                    }
-                    Err(e) => app.status(format!("User Dictionary: {e}")),
-                }
-            }
-        }
-    });
-    let list = app.session.execute("hyphenation.list", &json!({})).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-        for w in list {
-            let w = w.as_str().unwrap_or("").to_string();
-            ui.horizontal(|ui| {
-                ui.label(&w);
-                if ui.small_button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Remove"))).clicked() {
-                    let _ = app.run("hyphenation.removeException", json!({"word": w}));
-                }
-            });
-        }
-    });
+/// Whether the Convert dialog's two separators are the same (Number of Columns then applies).
+fn same_separators(d: &Dialog) -> bool {
+    resolved_separator(&d.s("columnSeparator")) == resolved_separator(&d.s("rowSeparator"))
 }
 
-fn is_modifier_key(key: egui::Key) -> bool {
-    use egui::Key::*;
-    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
+/// A count field's value as the commands read it: a whole number is an integer (`as_u64` refuses `2.0`, which is how the
+/// spinner stores it), anything else goes through unchanged for the command to refuse. One when unset.
+fn whole_number(value: Option<&Value>) -> Value {
+    match value {
+        None => json!(1),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f >= 0.0 && f.fract() == 0.0 && f < u64::MAX as f64 => json!(f as u64),
+            _ => Value::Number(n.clone()),
+        },
+        Some(other) => other.clone(),
+    }
 }
 
-fn keyboard_shortcuts(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let mut q = d.s("query");
-    ui.add(
-        egui::TextEdit::singleline(&mut q)
-            .hint_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Search commands")))
-            .desired_width(f32::INFINITY),
-    );
-    d.fields.insert("query".into(), json!(q));
-    let recording = d.s("recording");
-    // Capture the next key press for the command being recorded. Pressing a modifier
-    // reports the modifier itself as a key; skip it and wait for the key it modifies.
-    if !recording.is_empty() {
-        let pressed = ui.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } if !is_modifier_key(*key) => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
-        if let Some((key, m)) = pressed {
-            let sc = match key {
-                egui::Key::Escape => None,
-                egui::Key::Backspace if !m.any() => Some(String::new()),
-                _ => Some(crate::menus::shortcut_string(m, key)),
-            };
-            if let Some(sc) = sc {
-                let msg = match app.run("window.setShortcut", json!({"id": recording, "shortcut": sc})) {
-                    Ok(v) => match v["conflicts"].as_array().filter(|c| !c.is_empty()) {
-                        Some(c) => format!("Also used by: {}", c.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")),
-                        None => String::new(),
-                    },
-                    Err(e) => e,
-                };
-                d.fields.insert("message".into(), json!(msg));
-            }
-            d.fields.insert("recording".into(), json!(""));
+/// The dialog's chosen table style: none when unset, null or empty (a new table's [Basic Table]).
+fn table_style_field(d: &Dialog) -> Option<String> {
+    d.fields.get("tableStyle").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// The dialog's `tableStyle` as the table commands take it: null for none, the style's name, or
+/// a value that is neither (set through `ui.dialog.set`) as it is, for the command to refuse.
+fn table_style_value(d: &Dialog) -> Value {
+    match d.fields.get("tableStyle") {
+        None | Some(Value::String(_)) => table_style_field(d).map_or(Value::Null, Value::String),
+        Some(v) => v.clone(),
+    }
+}
+
+/// Extract once when opened. Cancel is read-only; confirmation adds exactly these colours.
+pub(crate) fn open_color_theme(app: &mut DesignApp, params: Value) {
+    match app.run("color.extractTheme", params) {
+        Ok(mut theme) => {
+            theme["name"] = json!("Color Theme");
+            app.ui.dialog = Some(Dialog::new("colorTheme", theme));
+        }
+        Err(message) => app.ui.dialog = Some(Dialog::new("alert", json!({"message": message}))),
+    }
+}
+
+#[cfg(test)]
+mod color_theme_tests {
+    use super::*;
+
+    /// A page past the end shows as the last page in the dialog, and Before Page puts the new
+    /// page before that one rather than at the end.
+    #[test]
+    fn insert_pages_before_a_page_past_the_end_goes_before_the_last() {
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"pages": 4, "facingPages": false})).unwrap();
+        let ids = |app: &DesignApp| {
+            let d = &app.session.doc().unwrap().doc;
+            (0..d.page_count()).map(|i| d.page(i).unwrap().id).collect::<Vec<_>>()
+        };
+        let old = ids(&app);
+        app.ui.dialog = Some(Dialog::new("insertPages", json!({"count": 1, "insert": "before", "page": 100, "parent": ""})));
+        confirm(&mut app).unwrap();
+        let now = ids(&app);
+        assert_eq!(now.len(), 5);
+        assert_eq!((now[..3].to_vec(), now[4]), (old[..3].to_vec(), old[3]), "the new page is fourth, before the old last page");
+    }
+
+    /// The course's chapter 25: Insert Pages as InDesign's. It opens after the page in view with
+    /// that page's parent; At Start of Document with B-Cover puts a B page first, and Before Page
+    /// with [None] puts a page without a parent before the page chosen.
+    #[test]
+    fn insert_pages_goes_before_a_page_or_at_the_start_with_the_chosen_parent() {
+        use super::table_layout_kit as kit;
+        use egui::accesskit::Role;
+        use egui_kittest::{Harness, kittest::Queryable};
+        // Facing: [1] [2 3] [4].
+        let mut app = kit::app(4, false);
+        let b = app.run("layout.parents.new", json!({"prefix": "B", "name": "Cover"})).unwrap()["id"].as_u64().unwrap();
+        let ids = |app: &DesignApp| -> Vec<u64> {
+            let d = &app.session.doc().unwrap().doc;
+            (0..d.page_count()).map(|i| d.page(i).unwrap().id.0).collect()
+        };
+        let old = ids(&app);
+        crate::menus::activate(&mut app, "layout.pages.insert", &Value::Null);
+        assert_eq!(app.ui.dialog.as_ref().unwrap().id, "insertPages");
+        let mut h = kit::harness_sized(app, egui::vec2(1000.0, 700.0));
+        for l in ["Pages:", "Insert:", "Parent:"] {
+            assert!(h.query_all_by_label(l).next().is_some(), "{l}");
+        }
+        // The dropdown named `label`, then its item `choice`.
+        let pick = |h: &mut Harness<'_, DesignApp>, label: &str, choice: &str| kit::pick(h, label, choice);
+        // After page 1 with A, at first; then At Start of Document, with B-Cover.
+        pick(&mut h, "Insert:", "At Start of Document");
+        pick(&mut h, "Parent:", "B-Cover");
+        kit::click(&mut h, &[Role::Button], "OK", 0);
+        assert!(h.state().ui.dialog.is_none());
+        let now = ids(h.state());
+        assert_eq!(now[1..], old[..], "the new page is first");
+        let parent = |app: &DesignApp, i: usize| app.session.doc().unwrap().doc.page(i).unwrap().parent.map(|p| p.0);
+        assert_eq!(parent(h.state(), 0), Some(b));
+        // Before page 4, with [None].
+        crate::dialogs::open_insert_pages(h.state_mut(), 0);
+        kit::steps(&mut h, 3);
+        pick(&mut h, "Insert:", "Before Page");
+        pick(&mut h, "Page", "4");
+        pick(&mut h, "Parent:", "[None]");
+        kit::click(&mut h, &[Role::Button], "OK", 0);
+        let then = ids(h.state());
+        assert_eq!(then.len(), 6);
+        assert_eq!(then[..3], now[..3], "the pages before it stay");
+        assert_eq!(then[4..], now[3..], "page 4 and those after it follow the new page");
+        assert_eq!(parent(h.state(), 3), None);
+    }
+
+    /// The course's chapter 18: Text Frame Options with Preview on shows the columns and the
+    /// inset on the page while the dialog is open; Cancel puts the frame back, OK sets them as one
+    /// undo step. The Paragraph Spacing Limit is set from the dialog too.
+    #[test]
+    fn text_frame_options_preview_shows_the_change_until_ok_or_cancel() {
+        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({})).unwrap();
+        let r = app.run("frame.create", json!({"rect": [36, 36, 336, 236], "content": "text", "text": "Hello"})).unwrap();
+        let id = designcraft_doc::ItemId(r["id"].as_u64().unwrap());
+        app.run("selection.set", json!({"ids": [id.0]})).unwrap();
+        let opts = |app: &DesignApp| app.session.doc().unwrap().doc.item(id).unwrap().text_frame().unwrap().options.clone();
+        let open = |app: &mut DesignApp| {
+            let mut d = Dialog::new("textFrameOptions", json!({}));
+            seed_text_frame_options(app, &mut d);
+            d
+        };
+        let mut d = open(&mut app);
+        d.fields.insert("columns".into(), json!("3"));
+        d.fields.insert("preview".into(), json!(true));
+        text_frame_preview(&mut app, &mut d);
+        assert_eq!(opts(&app).columns, 3, "previewed on the page");
+        d.fields.insert("insetTop".into(), json!("1p0"));
+        text_frame_preview(&mut app, &mut d);
+        assert_eq!((opts(&app).columns, opts(&app).inset[0]), (3, 12.0), "redone when a field changes");
+        d.fields.insert("preview".into(), json!(false));
+        text_frame_preview(&mut app, &mut d);
+        assert_eq!(opts(&app).columns, 1, "Preview off: the page as it was");
+        // A value OK would refuse: the page goes back while the status says why.
+        d.fields.insert("preview".into(), json!(true));
+        text_frame_preview(&mut app, &mut d);
+        assert_eq!(opts(&app).columns, 3);
+        let gutter = d.fields.get("gutter").cloned().unwrap_or_default();
+        d.fields.insert("gutter".into(), json!("wide"));
+        text_frame_preview(&mut app, &mut d);
+        assert_eq!(opts(&app).columns, 1, "the page as it was");
+        assert!(!d.fields.contains_key(PREVIEWED) && !d.s("status").is_empty());
+        d.fields.insert("gutter".into(), gutter);
+        d.fields.remove("status");
+        // Cancel after a preview: back as it was.
+        d.fields.insert("preview".into(), json!(true));
+        text_frame_preview(&mut app, &mut d);
+        app.ui.dialog = Some(d);
+        cancel(&mut app);
+        assert_eq!(opts(&app).columns, 1);
+        // OK after a preview: set once, one undo step.
+        let mut d = open(&mut app);
+        d.fields.insert("columns".into(), json!("2"));
+        d.fields.insert("verticalJustification".into(), json!("justify"));
+        d.fields.insert("paragraphSpacingLimit".into(), json!("2p0"));
+        d.fields.insert("preview".into(), json!(true));
+        text_frame_preview(&mut app, &mut d);
+        app.ui.dialog = Some(d);
+        confirm(&mut app).unwrap();
+        let o = opts(&app);
+        assert_eq!((o.columns, o.vj_paragraph_spacing_limit), (2, 24.0));
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(opts(&app).columns, 1, "one undo step");
+    }
+
+    /// Opened with the caret on the last line of a frame, Text Frame Options keep acting on that
+    /// frame while a preview pushes the caret's line into the next frame of the thread.
+    #[test]
+    fn text_frame_options_keep_their_frame_while_the_preview_reflows_the_caret() {
+        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({})).unwrap();
+        let text = (0..40).map(|i| format!("Line {i} of the threaded story.")).collect::<Vec<_>>().join(" ");
+        let a = app.run("frame.create", json!({"rect": [36, 36, 300, 120], "content": "text", "text": text})).unwrap();
+        let b = app.run("frame.create", json!({"rect": [36, 200, 300, 700], "content": "text", "text": "", "caret": false})).unwrap();
+        let (a, b, sid) =
+            (designcraft_doc::ItemId(a["id"].as_u64().unwrap()), designcraft_doc::ItemId(b["id"].as_u64().unwrap()), a["story"].as_u64().unwrap());
+        app.run("text.thread", json!({"from": a.0, "to": b.0})).unwrap();
+        let shown = |app: &DesignApp, f| {
+            let cs = designcraft_compose::compose_story(&app.session.doc().unwrap().doc, designcraft_doc::StoryId(sid), &Default::default());
+            cs.frame(f).unwrap().range.clone()
+        };
+        let caret = shown(&app, a).end - 1;
+        app.run("text.select", json!({"story": sid, "anchor": caret})).unwrap();
+        let inset = |app: &DesignApp, f| app.session.doc().unwrap().doc.item(f).unwrap().text_frame().unwrap().options.inset[0];
+        let mut d = Dialog::new("textFrameOptions", json!({}));
+        seed_text_frame_options(&app, &mut d);
+        d.fields.insert("inset".into(), json!("2p0"));
+        d.fields.insert("preview".into(), json!(true));
+        text_frame_preview(&mut app, &mut d);
+        assert!(shown(&app, b).contains(&caret), "the preview moved the caret's line into the next frame");
+        d.fields.insert("columns".into(), json!("2"));
+        text_frame_preview(&mut app, &mut d);
+        assert_eq!((inset(&app, a), inset(&app, b)), (24.0, 0.0), "the preview stays on the first frame");
+        app.ui.dialog = Some(d);
+        confirm(&mut app).unwrap();
+        assert_eq!((inset(&app, a), inset(&app, b)), (24.0, 0.0));
+    }
+
+    /// With the caret in the oval second frame of a thread whose first frame has uneven insets, the
+    /// dialog shows the one Inset of the oval and keeps the link on: both follow the frame it changes.
+    #[test]
+    fn text_frame_options_from_the_type_tool_show_the_inset_of_the_caret_frame() {
+        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({})).unwrap();
+        let text = (0..40).map(|i| format!("Line {i} of the threaded story.")).collect::<Vec<_>>().join(" ");
+        let a = app.run("frame.create", json!({"rect": [36, 36, 300, 120], "content": "text", "text": text})).unwrap();
+        let b =
+            app.run("frame.create", json!({"rect": [36, 200, 300, 700], "shape": "ellipse", "content": "text", "text": "", "caret": false})).unwrap();
+        let (a, b, sid) =
+            (designcraft_doc::ItemId(a["id"].as_u64().unwrap()), designcraft_doc::ItemId(b["id"].as_u64().unwrap()), a["story"].as_u64().unwrap());
+        app.run("text.thread", json!({"from": a.0, "to": b.0})).unwrap();
+        app.run("object.textFrameOptions", json!({"ids": [a.0], "inset": [1, 2, 3, 4]})).unwrap();
+        let cs = designcraft_compose::compose_story(&app.session.doc().unwrap().doc, designcraft_doc::StoryId(sid), &Default::default());
+        let caret = cs.frame(b).unwrap().range.start + 2;
+        app.run("text.select", json!({"story": sid, "anchor": caret})).unwrap();
+        let mut d = Dialog::new("textFrameOptions", json!({}));
+        seed_text_frame_options(&app, &mut d);
+        assert_eq!(d.fields.get("_targets"), Some(&json!([b.0])));
+        assert!(d.b("_shaped"), "the oval shows one Inset");
+        assert!(d.b("insetLinked"), "the first frame's uneven sides do not turn the link off");
+    }
+
+    /// A preview shown in one document goes when OK is refused, or Cancel is chosen, after another
+    /// document became active.
+    #[test]
+    fn text_frame_options_preview_goes_from_its_document_after_another_becomes_active() {
+        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        let make = |app: &mut crate::DesignApp| {
+            app.run("file.new", json!({})).unwrap();
+            let r = app.run("frame.create", json!({"rect": [36, 36, 300, 300], "content": "text", "text": "Hello"})).unwrap();
+            app.run("text.select", json!({"story": r["story"], "anchor": 2})).unwrap();
+            designcraft_doc::ItemId(r["id"].as_u64().unwrap())
+        };
+        let a = make(&mut app);
+        let first = |app: &DesignApp| {
+            let st = &app.session.documents()[0];
+            (st.doc.item(a).unwrap().text_frame().unwrap().options.columns, st.interaction.is_some())
+        };
+        let preview = |app: &mut DesignApp| {
+            let mut d = Dialog::new("textFrameOptions", json!({}));
+            seed_text_frame_options(app, &mut d);
+            d.fields.insert("columns".into(), json!("3"));
+            d.fields.insert("preview".into(), json!(true));
+            text_frame_preview(app, &mut d);
+            assert_eq!(first(app), (3, true), "previewed in the first document");
+            d
+        };
+        let d = preview(&mut app);
+        make(&mut app);
+        app.ui.dialog = Some(d);
+        let err = confirm(&mut app).unwrap_err().to_string();
+        assert!(err.contains("no longer the active one"), "{err}");
+        assert_eq!(first(&app), (1, false), "OK refused: the first document is as it was");
+        app.ui.dialog = None;
+        app.session.set_active(0);
+        let d = preview(&mut app);
+        app.session.set_active(1);
+        app.ui.dialog = Some(d);
+        cancel(&mut app);
+        assert_eq!(first(&app), (1, false), "Cancel: the first document is as it was");
+    }
+
+    /// Undo puts back the document's id counter, so a frame made after Undo can take the id of a
+    /// frame the dialog stored; OK is refused instead of changing the new frame.
+    #[test]
+    fn text_frame_options_from_the_type_tool_are_refused_after_undo_reuses_the_frame_id() {
+        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({})).unwrap();
+        let a = app.run("frame.create", json!({"rect": [36, 36, 300, 120], "content": "text", "text": "First"})).unwrap();
+        app.run("text.select", json!({"story": a["story"], "anchor": 1})).unwrap();
+        let mut d = Dialog::new("textFrameOptions", json!({}));
+        seed_text_frame_options(&app, &mut d);
+        d.fields.insert("columns".into(), json!("3"));
+        app.run("edit.undo", json!({})).unwrap();
+        let b = app.run("frame.create", json!({"rect": [36, 200, 300, 300], "content": "text", "text": "Second"})).unwrap();
+        assert_eq!(a["id"], b["id"], "the new frame takes the undone frame's id");
+        app.run("text.select", json!({"story": b["story"], "anchor": 1})).unwrap();
+        app.ui.dialog = Some(d);
+        let err = confirm(&mut app).unwrap_err().to_string();
+        assert!(err.contains("changed after the dialog opened"), "{err}");
+        let b = designcraft_doc::ItemId(b["id"].as_u64().unwrap());
+        assert_eq!(app.session.doc().unwrap().doc.item(b).unwrap().text_frame().unwrap().options.columns, 1, "the new frame is unchanged");
+    }
+
+    #[test]
+    fn toc_right_indent_separator_survives_the_dialog_and_update() {
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.newSample", json!({})).unwrap();
+        open_toc(&mut app);
+        app.ui.dialog.as_mut().unwrap().fields.insert(
+            "included".into(),
+            json!([
+                {"style": "Headline", "level": 1, "separator": " ^y "}
+            ]),
+        );
+        confirm(&mut app).unwrap();
+        if app.session.tool_id() == "tocPlace" {
+            app.run("toc.place", json!({"x":36,"y":36})).unwrap();
+        }
+        let separator = format!(" {} ", designcraft_doc::story::RIGHT_INDENT_TAB);
+        let d = &app.session.doc().unwrap().doc;
+        let toc = d.toc.as_ref().unwrap();
+        assert_eq!(toc.entries[0].separator.as_deref(), Some(separator.as_str()));
+        assert!(d.story(toc.story).unwrap().text.contains(&separator));
+        app.run("toc.update", json!({})).unwrap();
+        open_toc(&mut app);
+        assert_eq!(toc_rows(app.ui.dialog.as_ref().unwrap())[0].separator, " ^y ");
+        for text in ["^y", "^t^y", "^m^>", "unknown ^q and trailing ^", "a\t\u{E006}\u{2003}\u{2002}z"] {
+            assert_eq!(toc_separator_typed(&toc_separator_shown(text)), text);
+        }
+        // The picker after a literal caret: the caret stays, and the code is the code.
+        for (field, typed) in [("^", "^\u{E006}"), ("^^", "^\u{E006}"), ("a", "a\u{E006}"), ("^^^", "^^\u{E006}")] {
+            let mut f = field.to_string();
+            toc_separator_append(&mut f, "^y");
+            assert_eq!(toc_separator_typed(&f), typed, "{field:?} → {f:?}");
         }
     }
-    let ql = q.to_lowercase();
-    let mut rows: Vec<(String, String, String)> = designcraft_engine::command_specs()
-        .iter()
-        .filter(|c| !c.menu.is_empty() || c.shortcut.is_some())
-        .map(|c| (c.id.to_string(), c.label.to_string(), c.menu.join(" › ")))
-        .chain(crate::menus::UI_COMMANDS.iter().map(|c| (c.0.to_string(), c.1.to_string(), String::new())))
-        .filter(|(id, l, _)| ql.is_empty() || l.to_lowercase().contains(&ql) || id.to_lowercase().contains(&ql))
-        .collect();
-    rows.sort_by(|a, b| a.1.cmp(&b.1));
-    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-        egui::Grid::new("shortcuts").num_columns(3).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
-            for (id, label, menu) in &rows {
-                crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label.trim_end_matches('…')))
-                    .on_hover_text(format!("{id}{}", if menu.is_empty() { String::new() } else { format!("  ({menu})") }));
-                let cur = crate::menus::shortcut_of(app, id).map(|s| crate::menus::shortcut_text(&s)).unwrap_or_else(|| "—".into());
-                let text = if recording == *id { "Press keys…".to_string() } else { cur };
-                if ui.add(egui::Button::new(text).min_size(egui::vec2(110.0, 0.0))).clicked() {
-                    d.fields.insert("recording".into(), json!(id));
-                    d.fields.insert("message".into(), json!(""));
-                }
-                if app.ui.shortcuts.contains_key(id) {
-                    if ui.small_button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Default"))).clicked() {
-                        let _ = app.run("window.setShortcut", json!({"id": id, "shortcut": null}));
-                    }
-                } else {
-                    ui.label("");
-                }
-                ui.end_row();
-            }
-        });
-    });
-    let msg = d.s("message");
-    if !msg.is_empty() {
-        ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(240, 180, 60)));
-    }
-    if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Reset All to Defaults"))).clicked() {
-        let _ = app.run("window.resetShortcuts", json!({}));
+
+    #[test]
+    fn color_theme_cancel_is_read_only_and_confirm_adds_the_preview() {
+        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let theme = json!({"name":"Fashion", "colors":["#102030", "#f0a020"]});
+        app.ui.dialog = Some(Dialog::new("colorTheme", theme.clone()));
+        cancel(&mut app);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        app.ui.dialog = Some(Dialog::new("colorTheme", theme));
+        confirm(&mut app).unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.color_groups.last().unwrap().name, "Fashion");
+        assert_eq!(doc.color_groups.last().unwrap().swatches.len(), 2);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, before);
+        app.ui.dialog = Some(Dialog::new("colorTheme", json!({"name":" ","colors":["#102030"]})));
+        assert!(confirm(&mut app).is_err());
+        assert_eq!(app.ui.dialog.as_ref().unwrap().id, "colorTheme");
+        assert_eq!(app.session.active().unwrap().doc, before);
     }
 }
 
@@ -252,83 +563,103 @@ pub fn open_print(app: &mut DesignApp) {
 }
 
 /// File › Export PDF…: the "Export PDF" options dialog, seeded from the persisted settings
-/// (`UiState.pdf_export`) and the active document. `pages` is per-job (not persisted); `flatten`
-/// falls back to the global flattener preset when the persisted value is empty.
+/// (`UiState.pdf_export`). `pages` is per-job (not persisted); `flatten` falls back to the global
+/// flattener preset until the user has chosen a flattener in the dialog (`flatten_chosen`).
+/// `title` starts empty: a title given to the
+/// dialog is the PDF's title and names the file, and without one the file is named after the
+/// document and the PDF takes its title from File Info.
 pub fn open_pdf_export(app: &mut DesignApp) {
     let mut fields = serde_json::to_value(&app.ui.pdf_export).unwrap_or_else(|_| json!({}));
     if let Value::Object(m) = &mut fields {
-        let title = app.session.active().map(|st| st.doc.title.clone()).unwrap_or_default();
-        m.insert("title".into(), json!(title));
         m.insert("pages".into(), json!("all"));
-        if app.ui.pdf_export.flatten.is_empty() {
-            m.insert("flatten".into(), json!(app.ui.flattener));
-        }
+        let flatten = app.ui.pdf_export.resolved_flatten(&app.ui.flattener);
+        m.insert("flatten".into(), json!(flatten));
     }
     app.ui.dialog = Some(Dialog::new("pdfExport", fields));
 }
 
-fn print_dialog(app: &crate::DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let printers: Vec<String> = d
-        .fields
-        .get("printers")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    egui::Grid::new("print").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Printer:"));
-        let cur = d.s("printer");
-        if printers.is_empty() {
-            crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "System default")).italics());
-        } else {
-            egui::ComboBox::from_id_salt("printer").selected_text(&cur).width(220.0).show_ui(ui, |ui| {
-                for p in &printers {
-                    if ui.selectable_label(*p == cur, p).clicked() {
-                        d.fields.insert("printer".into(), json!(p));
-                    }
-                }
-            });
-        }
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Copies:"));
-        text_field(ui, d, "copies", 50.0);
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Pages:"));
-        ui.vertical(|ui| {
-            let range = d.s("range");
-            if ui.radio(range == "all", "All").clicked() {
-                d.fields.insert("range".into(), json!("all"));
-            }
-            ui.horizontal(|ui| {
-                if ui.radio(range == "range", "Range:").clicked() {
-                    d.fields.insert("range".into(), json!("range"));
-                }
-                text_field(ui, d, "pages", 120.0);
-            });
-        });
-        ui.end_row();
-        ui.label("");
-        ui.vertical(|ui| {
-            check(ui, d, "spreads", crate::i18n::tr(&app.ui.language, "Spreads"));
-            check(ui, d, "marks", crate::i18n::tr(&app.ui.language, "Printer's Marks"));
-            check(ui, d, "bleed", crate::i18n::tr(&app.ui.language, "Include Bleed"));
-        });
-        ui.end_row();
-    });
+/// File › Export EPUB…: the EPUB Export Options dialog, seeded from the document's Split
+/// Document setting.
+pub fn open_epub_export(app: &mut DesignApp) {
+    use designcraft_doc::EpubSplit;
+    let split = app.session.active().map(|st| st.doc.settings.epub_split.clone()).unwrap_or_default();
+    let fields = match split {
+        EpubSplit::Off => json!({}),
+        EpubSplit::Style(name) => json!({"split": true, "mode": "style", "style": name}),
+        EpubSplit::ExportTags => json!({"split": true, "mode": "exportTags"}),
+    };
+    app.ui.dialog = Some(Dialog::new("epubExport", fields));
+}
+
+/// The Split Document setting the EPUB Export Options dialog's fields describe.
+fn epub_export_split(d: &Dialog) -> designcraft_doc::EpubSplit {
+    use designcraft_doc::EpubSplit;
+    if !d.b("split") {
+        EpubSplit::Off
+    } else if d.s("mode") == "exportTags" {
+        EpubSplit::ExportTags
+    } else {
+        EpubSplit::Style(d.s("style"))
+    }
+}
+
+/// EPUB Export Options › Choose…: the image file picked goes into the dialog's Cover Image field
+/// while it is open.
+fn set_epub_cover(app: &mut DesignApp, path: String) -> Result<Value, String> {
+    if let Some(d) = app.ui.dialog.as_mut().filter(|d| d.id == "epubExport") {
+        d.fields.insert("coverImage".into(), json!(path));
+    }
+    Ok(Value::Null)
 }
 
 /// The presets offered by the Export PDF dialog, in display order. The stored value is the
 /// English name; the caption is translated.
-const PDF_EXPORT_PRESETS: &[&str] = &["Desktop Printing", "Commercial Printing", "Screen and Email", "PDF/X-4", "PDF/A-2b", "Custom"];
+const PDF_EXPORT_PRESETS: &[&str] =
+    &["Desktop Printing", "Commercial Printing", "Screen and Email", "PDF/X-1a:2003", "PDF/X-4", "PDF/A-2b", "Custom"];
 
-/// Apply a preset's dependent fields. Flatten is only touched by "Screen and Email"; "Custom"
-/// (and any unknown value) changes nothing.
+/// The `file.exportPdf` options the Export PDF dialog's fields stand for (pages and title aside).
+fn pdf_export_params(d: &Dialog) -> Value {
+    let mut params = json!({
+        "standard": d.s("standard"),
+        "compressImages": d.b("compressImages"),
+        "spreads": d.b("spreads"),
+        "bleed": d.b("bleed"),
+        "tagged": d.b("tagged"),
+        "marks": {
+            "crop": d.b("marksCrop"),
+            "bleed": d.b("marksBleed"),
+            "pageInfo": d.b("marksPageInfo"),
+            "weight": d.pt("marksWeight").unwrap_or(0.25),
+            "offset": d.pt("marksOffset").unwrap_or(6.0),
+        },
+    });
+    let flatten = d.s("flatten");
+    params["flatten"] = if flatten.is_empty() { json!(false) } else { json!(flatten) };
+    params
+}
+
+/// The PDF presets a document can be exported with, by name (Custom aside).
+pub(crate) fn pdf_presets() -> impl Iterator<Item = &'static str> {
+    PDF_EXPORT_PRESETS.iter().copied().filter(|p| *p != "Custom")
+}
+
+/// The `file.exportPdf` options of PDF preset `preset`, as the Export PDF dialog sets them.
+pub(crate) fn pdf_preset_params(preset: &str) -> Value {
+    let mut d = Dialog::new("pdfExport", json!({}));
+    apply_pdf_preset(&mut d, preset);
+    pdf_export_params(&d)
+}
+
+/// Apply a preset's dependent fields. Every preset keeps live transparency (`flatten = ""`)
+/// except `"PDF/X-1a:2003"` (High Resolution); `"Custom"` (and any unknown value) changes nothing.
 fn apply_pdf_preset(d: &mut Dialog, preset: &str) {
     let (standard, compress, crop, bleed, page_info, flatten) = match preset {
-        "Desktop Printing" => ("none", false, false, false, false, None),
-        "Commercial Printing" => ("none", true, true, true, false, None),
-        "Screen and Email" => ("none", true, false, false, false, Some("low")),
-        "PDF/X-4" => ("x4", false, true, true, false, None),
-        "PDF/A-2b" => ("a2b", false, false, false, false, None),
+        "Desktop Printing" => ("none", false, false, false, false, ""),
+        "Commercial Printing" => ("none", true, true, true, false, ""),
+        "Screen and Email" => ("none", true, false, false, false, ""),
+        "PDF/X-1a:2003" => ("x1a", false, true, true, false, "high"),
+        "PDF/X-4" => ("x4", false, true, true, false, ""),
+        "PDF/A-2b" => ("a2b", false, false, false, false, ""),
         _ => return,
     };
     d.fields.insert("standard".into(), json!(standard));
@@ -336,84 +667,54 @@ fn apply_pdf_preset(d: &mut Dialog, preset: &str) {
     d.fields.insert("marksCrop".into(), json!(crop));
     d.fields.insert("marksBleed".into(), json!(bleed));
     d.fields.insert("marksPageInfo".into(), json!(page_info));
-    if let Some(f) = flatten {
-        d.fields.insert("flatten".into(), json!(f));
-    }
+    d.fields.insert("flatten".into(), json!(flatten));
 }
 
-/// File › Export PDF: the "Export PDF" options (General / Compression / Marks and Bleeds /
-/// Advanced). Selecting a preset fills the dependent fields; editing any other control flips the
-/// preset back to "Custom".
-fn pdf_export(app: &crate::DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let lang = app.ui.language.as_str();
-    let head = |ui: &mut egui::Ui, t: &str| {
-        ui.add_space(6.0);
-        crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(lang, t)).font(semibold(12.0)));
-    };
-    // Snapshot the non-preset fields so a manual edit can be detected after drawing.
-    let before = d.fields.clone();
-    let mut preset_clicked = false;
-
-    head(ui, "General");
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Preset:"));
-        let cur = d.s("preset");
-        egui::ComboBox::from_id_salt("pdf_preset").selected_text(crate::rtl::widget(ui, crate::i18n::tr(lang, &cur))).width(200.0).show_ui(
-            ui,
-            |ui| {
-                for p in PDF_EXPORT_PRESETS {
-                    if ui.selectable_label(cur == *p, crate::rtl::widget(ui, crate::i18n::tr(lang, p))).clicked() {
-                        d.fields.insert("preset".into(), json!(*p));
-                        preset_clicked = true;
-                    }
-                }
-            },
-        );
-    });
-    if preset_clicked {
-        let p = d.s("preset");
-        apply_pdf_preset(d, &p);
-    }
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Page Range:"));
-        text_field(ui, d, "pages", 160.0);
-    });
-    check(ui, d, "spreads", crate::i18n::tr(lang, "Spreads"));
-
-    head(ui, "Compression");
-    check(ui, d, "compressImages", crate::i18n::tr(lang, "Compress images"));
-
-    head(ui, "Marks and Bleeds");
-    check(ui, d, "bleed", crate::i18n::tr(lang, "Include document bleed"));
-    check(ui, d, "marksCrop", crate::i18n::tr(lang, "Crop Marks"));
-    check(ui, d, "marksBleed", crate::i18n::tr(lang, "Bleed Marks"));
-    check(ui, d, "marksPageInfo", crate::i18n::tr(lang, "Page Information"));
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Weight:"));
-        text_field(ui, d, "marksWeight", 60.0);
-        ui.add_space(8.0);
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Offset:"));
-        text_field(ui, d, "marksOffset", 60.0);
-    });
-
-    head(ui, "Advanced");
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Standard:"));
-        translated_combo(lang, ui, d, "standard", &[("none", "None"), ("x4", "PDF/X-4"), ("a2b", "PDF/A-2b")]);
-    });
-    check(ui, d, "tagged", crate::i18n::tr(lang, "Tagged PDF"));
-
-    // Any edit other than picking a preset means the settings are no longer that preset.
-    if !preset_clicked && d.fields != before {
-        d.fields.insert("preset".into(), json!("Custom"));
-    }
+/// The first frame Text Frame Options changes: the first selected item, the frame that shows the
+/// caret, or the first frame holding selected text.
+fn options_frame(app: &DesignApp) -> Option<designcraft_doc::ItemId> {
+    designcraft_engine::cmd::text_frame_options_frames(&app.session).first().copied()
 }
 
-/// The options of the selected text frame (the first selected item, or the frame of the caret).
+/// The selected text frame's width (its own, before rotation).
+fn selected_frame_width(app: &DesignApp) -> Option<f64> {
+    let st = app.session.active()?;
+    Some(st.doc.item(options_frame(app)?)?.inner_bounds().width())
+}
+
+/// The options of the frame Text Frame Options shows.
 fn selected_frame_options(app: &DesignApp) -> Option<designcraft_doc::TextFrameOptions> {
     let st = app.session.active()?;
-    let fid = st.selection.items.first().copied().or_else(|| st.selection.text.and_then(|t| t.frame))?;
-    st.doc.item(fid)?.text_frame().map(|t| t.options.clone())
+    st.doc.item(options_frame(app)?)?.text_frame().map(|t| t.options.clone())
+}
+
+/// True when every text frame the dialog changes has the same inset on all four sides: the
+/// selected items, else the frame that shows the caret or every frame holding selected text.
+fn selected_frames_have_even_insets(app: &DesignApp) -> bool {
+    let Some(st) = app.session.active() else {
+        return true;
+    };
+    let ids = designcraft_engine::cmd::text_frame_options_frames(&app.session);
+    ids.iter().filter_map(|id| st.doc.item(*id)?.text_frame()).all(|t| t.options.inset.iter().all(|v| (v - t.options.inset[0]).abs() < 1e-9))
+}
+
+/// Whether every text frame the dialog changes (the selected items, else the frame that shows the
+/// caret or every frame holding selected text) has an outline that is not its own axis-aligned rectangle: an oval, a polygon, rounded or other corner
+/// options. Its text keeps one inset from the outline, as compose sets it; type on a path doesn't.
+/// A selection that mixes them with rectangular frames shows the four sides, so each frame keeps
+/// the sides left as shown.
+fn selected_frame_is_shaped(app: &DesignApp) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let shaped = |fid: designcraft_doc::ItemId| -> Option<bool> {
+        let item = st.doc.item(fid)?;
+        if item.text_frame()?.options.path.is_some() {
+            return Some(false);
+        }
+        let bp = if item.corners.is_none() { item.path.to_bezpath() } else { designcraft_geom::corners::apply(&item.path, &item.corners) };
+        Some(designcraft_compose::FrameOutline::new(&bp, 0.0).is_some())
+    };
+    let ids = designcraft_engine::cmd::text_frame_options_frames(&app.session);
+    !ids.is_empty() && ids.iter().all(|&fid| shaped(fid).unwrap_or(false))
 }
 
 /// Object › Text Frame Options shows the selected frame's options. `_shown` keeps what it showed,
@@ -424,22 +725,114 @@ fn seed_text_frame_options(app: &DesignApp, d: &mut Dialog) {
         return;
     }
     let o = selected_frame_options(app).unwrap_or_default();
-    let units = app.session.active().map(|s| s.doc.settings.horizontal_units).unwrap_or(Unit::Picas);
-    let fm = |v: f64| json!(format_measure(v, units));
-    let shown = json!({
-        "columns": o.columns, "gutter": fm(o.gutter),
-        "insetTop": fm(o.inset[0]), "insetLeft": fm(o.inset[1]), "insetBottom": fm(o.inset[2]), "insetRight": fm(o.inset[3]),
-        "verticalJustification": serde_json::to_value(o.vertical_justification).unwrap_or(Value::Null),
-        "columnRule": o.column_rule, "columnRuleWeight": format_measure(o.column_rule_weight, Unit::Points), "columnRuleColor": o.column_rule_color,
-        "columnRuleTint": percent(o.column_rule_tint), "columnRuleTopInset": fm(o.column_rule_top_inset),
-        "columnRuleBottomInset": fm(o.column_rule_bottom_inset), "columnRuleOffset": fm(o.column_rule_offset),
-    });
+    let units = doc_unit(app);
+    // The spinner fields show their measures in it and a bare number typed is in it (#2739):
+    // kept from when the dialog opened, as the Rectangle dialog keeps its units.
+    d.unit = units;
+    let mut shown = text_frame_fields(&o, units, selected_frame_width(app), &document_grid(app));
+    // A non-rectangular frame shows one Inset (its top inset, the one kept from the outline).
+    let shaped = selected_frame_is_shaped(app);
+    if shaped && let Value::Object(m) = &mut shown {
+        m.insert("inset".into(), json!(format_measure(o.inset[0], units)));
+    }
+    d.fields.insert("_shaped".into(), json!(shaped));
+    if let Some(targets) = typing_frame_ids(app) {
+        d.fields.entry("_targets").or_insert(targets);
+        if let Some(epoch) = app.session.active().map(|doc| doc.identity_epoch) {
+            d.fields.entry("_targetsDoc").or_insert(json!(epoch));
+        }
+    }
     if let Value::Object(m) = &shown {
         for (k, v) in m {
             d.fields.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
+    // Linked only when no selected frame has uneven sides, so a typed side cannot overwrite them.
+    d.fields.entry("insetLinked".to_string()).or_insert_with(|| json!(selected_frames_have_even_insets(app)));
+    // The frame's width: Fixed Number shows each column's width from it as the fields change.
+    if let Some(w) = selected_frame_width(app) {
+        d.fields.insert("_frameWidth".into(), json!(w));
+    }
+    // Typing in a frame: the frames taken when the dialog opens, so a preview that reflows the
+    // text into another frame does not change which frames the options apply to.
+    if let Some(ids) = typing_frame_ids(app) {
+        d.fields.insert("_targets".into(), ids);
+        // The document state those frames are in: another document, or the document after
+        // Revert, can reuse their ids.
+        d.fields.insert("_targetsDoc".into(), json!(app.session.active().map(|doc| doc.identity_epoch)));
+        // Undo puts back the document's id counter, so a frame made after it can take a stored id.
+        d.fields.insert("_targetsRevision".into(), json!(app.session.active().map(base_revision)));
+    }
     d.fields.insert("_shown".into(), shown);
+}
+
+/// The active document's baseline grid (the default one without a document).
+pub(crate) fn document_grid(app: &DesignApp) -> designcraft_doc::BaselineGrid {
+    app.session.active().map(|s| s.doc.settings.baseline_grid.clone()).unwrap_or_default()
+}
+
+/// Text frame options `o` as the Text Frame Options dialog's fields, measures in `units`; with the
+/// frame's width, a Fixed Number column shows the width it gets. Without a custom baseline grid of
+/// its own, the frame shows `doc_grid`'s start and increment.
+pub(crate) fn text_frame_fields(
+    o: &designcraft_doc::TextFrameOptions,
+    units: Unit,
+    frame_width: Option<f64>,
+    doc_grid: &designcraft_doc::BaselineGrid,
+) -> Value {
+    let fm = |v: f64| json!(format_measure(v, units));
+    // Fixed Number: the width each column gets in the frame (shown, as in InDesign).
+    let inner = frame_width.map(|w| w - o.inset[1] - o.inset[3]).unwrap_or(0.0);
+    let n = o.columns.max(1) as f64;
+    let width = match o.columns_kind {
+        designcraft_doc::ColumnsKind::FixedWidth if o.column_width > 0.0 => o.column_width,
+        _ => ((inner - o.gutter * (n - 1.0)) / n).max(0.0),
+    };
+    let kind = |v: Value| v.as_str().unwrap_or_default().to_string();
+    // A frame without a custom baseline grid shows the document grid's start and increment.
+    let grid = o.baseline_grid.unwrap_or_else(|| {
+        let g = doc_grid;
+        let relative_to = match g.relative_to {
+            designcraft_doc::GridRelative::TopOfPage => designcraft_doc::FrameGridRelative::TopOfPage,
+            designcraft_doc::GridRelative::TopMargin => designcraft_doc::FrameGridRelative::TopMargin,
+        };
+        designcraft_doc::FrameBaselineGrid { start: g.start, increment: g.increment, relative_to }
+    });
+    json!({
+        "columns": o.columns, "gutter": fm(o.gutter),
+        "columnsKind": kind(serde_json::to_value(o.columns_kind).unwrap_or_default()), "columnWidth": fm(width),
+        "balanceColumns": o.balance_columns, "ignoreWrap": o.ignore_wrap,
+        "firstBaseline": kind(serde_json::to_value(o.first_baseline).unwrap_or_default()), "firstBaselineMin": fm(o.first_baseline_min),
+        "insetTop": fm(o.inset[0]), "insetLeft": fm(o.inset[1]), "insetBottom": fm(o.inset[2]), "insetRight": fm(o.inset[3]),
+        "verticalJustification": serde_json::to_value(o.vertical_justification).unwrap_or(Value::Null),
+        "paragraphSpacingLimit": fm(o.vj_paragraph_spacing_limit),
+        "columnRule": o.column_rule, "columnRuleWeight": format_measure(o.column_rule_weight, Unit::Points), "columnRuleColor": o.column_rule_color,
+        "columnRuleTint": percent(o.column_rule_tint), "columnRuleTopInset": fm(o.column_rule_top_inset),
+        "columnRuleBottomInset": fm(o.column_rule_bottom_inset), "columnRuleOffset": fm(o.column_rule_offset),
+        "autoSize": serde_json::to_value(o.auto_size).unwrap_or(Value::Null),
+        "autoSizeReference": designcraft_engine::autosize::REFERENCES.get(usize::from(o.auto_size_ref)).copied().unwrap_or("topCenter"),
+        "useMinimumHeight": o.auto_size_use_min_height, "minimumHeight": fm(o.auto_size_min_height),
+        "useMinimumWidth": o.auto_size_use_min_width, "minimumWidth": fm(o.auto_size_min_width),
+        "noLineBreaks": o.auto_size_no_line_breaks,
+        "customGrid": o.baseline_grid.is_some(), "gridStart": fm(grid.start), "gridIncrement": fm(grid.increment),
+        "gridRelativeTo": grid.relative_to.name(),
+    })
+}
+
+/// The document's revision without a preview on top: the one the open gesture began at.
+fn base_revision(st: &designcraft_engine::DocState) -> u64 {
+    st.interaction.as_ref().map_or(st.revision, |it| it.revision)
+}
+
+/// With the Type tool and no frame selected: the frame that shows the caret, or every frame that
+/// holds part of the selected text.
+fn typing_frame_ids(app: &DesignApp) -> Option<Value> {
+    let st = app.session.active()?;
+    if !st.selection.items.is_empty() || st.selection.text.is_none() {
+        return None;
+    }
+    let ids: Vec<u64> = designcraft_engine::cmd::text_frame_options_frames(&app.session).iter().map(|f| f.0).collect();
+    Some(json!(ids))
 }
 
 /// A 0..1 tint as a percentage ("40", "12.5").
@@ -448,73 +841,59 @@ fn percent(t: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn text_frame_options_dialog(app: &DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let lang = app.ui.language.clone();
-    let tr = |s: &'static str| crate::i18n::tr(&lang, s);
-    egui::Grid::new("tfo").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, tr("Number of columns"));
-        text_field(ui, d, "columns", 80.0);
-        ui.end_row();
-        crate::rtl::label(ui, tr("Gutter"));
-        text_field(ui, d, "gutter", 80.0);
-        ui.end_row();
-    });
-    ui.add_space(6.0);
-    crate::rtl::label(ui, egui::RichText::new(tr("Inset spacing")).font(semibold(12.0)));
-    egui::Grid::new("tfo_inset").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        for (label, key) in [("Top", "insetTop"), ("Bottom", "insetBottom"), ("Left", "insetLeft"), ("Right", "insetRight")] {
-            crate::rtl::label(ui, tr(label));
-            text_field(ui, d, key, 80.0);
-            ui.end_row();
+/// Preview on: the options show on the page (redone when a field changes) without an undo step;
+/// off, the page goes back.
+fn text_frame_preview(app: &mut DesignApp, d: &mut Dialog) {
+    let shown = d.fields.get(PREVIEWED).cloned();
+    if !d.b("preview") {
+        if shown.is_some() {
+            end_text_frame_preview(app, d);
+            d.fields.remove("status");
         }
-    });
-    ui.add_space(6.0);
-    egui::Grid::new("tfo_vj").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, tr("Vertical justification"));
-        let cur = d.s("verticalJustification");
-        egui::ComboBox::from_id_salt("vj").selected_text(crate::rtl::widget(ui, crate::i18n::tr(&lang, &cur))).show_ui(ui, |ui| {
-            for v in ["top", "center", "bottom", "justify"] {
-                if ui.selectable_label(cur == v, crate::rtl::widget(ui, crate::i18n::tr(&lang, v))).clicked() {
-                    d.fields.insert("verticalJustification".into(), json!(v));
-                }
+        return;
+    }
+    let params = match text_frame_params(app, d) {
+        Ok(p) => Value::Object(p),
+        Err(e) => {
+            // Values OK would refuse don't stay on the page: it goes back to how it was.
+            if shown.is_some() {
+                end_text_frame_preview(app, d);
             }
-        });
-        ui.end_row();
-    });
-    ui.add_space(6.0);
-    crate::rtl::label(ui, egui::RichText::new(tr("Column Rules")).font(semibold(12.0)));
-    check(ui, d, "columnRule", tr("Insert Column Rule"));
-    let swatches: Vec<String> = app
-        .session
-        .active()
-        .map(|s| {
-            s.doc
-                .swatches
-                .iter()
-                .filter(|w| !matches!(w.value, designcraft_color::swatch::SwatchValue::Gradient { .. }))
-                .map(|w| w.name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let opts: Vec<(&str, &str)> = swatches.iter().map(|n| (n.as_str(), n.as_str())).collect();
-    egui::Grid::new("tfo_rule").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, tr("Weight"));
-        text_field(ui, d, "columnRuleWeight", 70.0);
-        ui.end_row();
-        crate::rtl::label(ui, tr("Color"));
-        combo(ui, d, "columnRuleColor", &opts);
-        ui.end_row();
-        for (label, key) in [
-            ("Tint %", "columnRuleTint"),
-            ("Top Inset", "columnRuleTopInset"),
-            ("Bottom Inset", "columnRuleBottomInset"),
-            ("Horizontal Offset", "columnRuleOffset"),
-        ] {
-            crate::rtl::label(ui, tr(label));
-            text_field(ui, d, key, 70.0);
-            ui.end_row();
+            d.fields.insert("status".into(), json!(e));
+            return;
         }
-    });
+    };
+    if shown.as_ref() == Some(&params) {
+        return;
+    }
+    // Nothing edited (yet, or any more): the page as it was.
+    if params.as_object().is_some_and(|m| m.keys().all(|k| k == "ids")) {
+        if shown.is_some() {
+            end_text_frame_preview(app, d);
+        }
+        return;
+    }
+    if shown.is_none() {
+        if let Err(e) = app.session.begin_interaction("Text Frame Options") {
+            d.fields.insert("status".into(), json!(e.to_string()));
+            return;
+        }
+        d.fields.insert(PREVIEW_DOC.into(), json!(app.session.active().map(|doc| doc.uid)));
+    }
+    match app.session.preview("object.textFrameOptions", params.clone()) {
+        Ok(()) => d.fields.remove("status"),
+        Err(e) => d.fields.insert("status".into(), json!(e.to_string())),
+    };
+    d.fields.insert(PREVIEWED.into(), params);
+}
+
+/// The preview goes from the document it was shown in, also when another document is active now.
+fn end_text_frame_preview(app: &mut DesignApp, d: &mut Dialog) {
+    d.fields.remove(PREVIEWED);
+    match d.fields.remove(PREVIEW_DOC).as_ref().and_then(Value::as_u64) {
+        Some(uid) => app.session.cancel_interaction_of(uid),
+        None => app.session.cancel_interaction(),
+    }
 }
 
 /// Whether the user changed `key` from what the dialog showed.
@@ -527,9 +906,48 @@ fn edited(d: &Dialog, key: &str) -> bool {
     d.fields.contains_key(key) && d.s(key).trim() != shown.trim()
 }
 
+/// The custom baseline grid of Text Frame Options: `None` if nothing about it was edited, else off
+/// (null) or the fields the user changed.
+fn text_frame_baseline_grid(d: &Dialog, bad: &dyn Fn(&str) -> String) -> Result<Option<Value>, String> {
+    let grid_keys = ["customGrid", "gridStart", "gridIncrement", "gridRelativeTo"];
+    if !grid_keys.iter().any(|k| edited(d, k)) {
+        return Ok(None);
+    }
+    if !d.b("customGrid") {
+        return Ok(Some(Value::Null));
+    }
+    let all = edited(d, "customGrid");
+    let mut g = Map::new();
+    if all || edited(d, "gridStart") {
+        g.insert("start".into(), json!(d.m("gridStart").ok_or_else(|| bad("the baseline grid start is not a measure"))?));
+    }
+    if all || edited(d, "gridIncrement") {
+        g.insert(
+            "increment".into(),
+            json!(d.m("gridIncrement").filter(|v| *v > 0.0).ok_or_else(|| bad("the baseline grid increment must be a measure greater than zero"))?),
+        );
+    }
+    if all || edited(d, "gridRelativeTo") {
+        g.insert("relativeTo".into(), json!(d.s("gridRelativeTo")));
+    }
+    Ok(Some(Value::Object(g)))
+}
+
 fn confirm_text_frame_options(app: &mut DesignApp, d: &mut Dialog) -> Result<Value, String> {
     seed_text_frame_options(app, d);
-    let d = &*d;
+    // The preview goes; the options are set once, as one undo step.
+    if d.fields.contains_key(PREVIEWED) {
+        end_text_frame_preview(app, d);
+    }
+    let p = text_frame_params(app, d)?;
+    if p.keys().all(|k| k == "ids") {
+        return Ok(Value::Null);
+    }
+    app.run("object.textFrameOptions", Value::Object(p))
+}
+
+/// The `object.textFrameOptions` params of what the dialog changed.
+fn text_frame_params(app: &DesignApp, d: &Dialog) -> Result<Map<String, Value>, String> {
     let mut p = Map::new();
     let bad = |what: &str| format!("Text Frame Options: {what}");
     if edited(d, "columns") {
@@ -551,8 +969,28 @@ fn confirm_text_frame_options(app: &mut DesignApp, d: &mut Dialog) -> Result<Val
         }
         p.insert("inset".into(), json!(inset));
     }
+    if edited(d, "balanceColumns") {
+        p.insert("balanceColumns".into(), json!(d.b("balanceColumns")));
+    }
     if edited(d, "verticalJustification") {
         p.insert("verticalJustification".into(), json!(d.s("verticalJustification")));
+    }
+    for key in ["columnsKind", "firstBaseline"] {
+        if edited(d, key) {
+            p.insert(key.into(), json!(d.s(key)));
+        }
+    }
+    // The width counts only for Fixed Width columns (Fixed Number shows it).
+    if d.s("columnsKind") == "fixedWidth" && (edited(d, "columnWidth") || edited(d, "columnsKind")) {
+        p.insert("columnWidth".into(), json!(d.m("columnWidth").ok_or_else(|| bad("the column width is not a measure"))?));
+    }
+    if edited(d, "firstBaselineMin") {
+        p.insert("firstBaselineMin".into(), json!(d.m("firstBaselineMin").ok_or_else(|| bad("the first baseline minimum is not a measure"))?));
+    }
+    for key in ["balanceColumns", "ignoreWrap"] {
+        if edited(d, key) {
+            p.insert(key.into(), json!(d.b(key)));
+        }
     }
     if edited(d, "columnRule") {
         p.insert("columnRule".into(), json!(d.b("columnRule")));
@@ -575,1206 +1013,986 @@ fn confirm_text_frame_options(app: &mut DesignApp, d: &mut Dialog) -> Result<Val
             p.insert(key.into(), json!(d.m(key).ok_or_else(|| bad(what))?));
         }
     }
-    if p.is_empty() {
-        return Ok(Value::Null);
+    for key in ["autoSize", "autoSizeReference"] {
+        if edited(d, key) {
+            p.insert(key.into(), json!(d.s(key)));
+        }
     }
-    // Typing in a frame: the options apply to that frame.
-    if let Some(st) = app.session.active()
-        && st.selection.items.is_empty()
-        && let Some(f) = st.selection.text.and_then(|t| t.frame)
-    {
-        p.insert("ids".into(), json!([f.0]));
+    for key in ["useMinimumHeight", "useMinimumWidth", "noLineBreaks"] {
+        if edited(d, key) {
+            p.insert(key.into(), json!(d.b(key)));
+        }
     }
-    app.run("object.textFrameOptions", Value::Object(p))
+    for (key, what) in [("minimumHeight", "the minimum height is not a measure"), ("minimumWidth", "the minimum width is not a measure")] {
+        if edited(d, key) {
+            p.insert(key.into(), json!(d.m(key).filter(|v| *v >= 0.0).ok_or_else(|| bad(what))?));
+        }
+    }
+    // The custom baseline grid: off, or the fields the user changed (all of them when it is
+    // turned on, since it shows the document grid's).
+    if let Some(grid) = text_frame_baseline_grid(d, &bad)? {
+        p.insert("baselineGrid".into(), grid);
+    }
+    if edited(d, "paragraphSpacingLimit") {
+        p.insert(
+            "paragraphSpacingLimit".into(),
+            json!(d.m("paragraphSpacingLimit").filter(|v| *v >= 0.0).ok_or_else(|| bad("the paragraph spacing limit is not a measure"))?),
+        );
+    }
+    if let Some(ids) = text_frame_targets(app, d).map_err(bad)? {
+        p.insert("ids".into(), ids);
+    }
+    Ok(p)
 }
 
+/// Typing in a frame: the frame that showed the caret, or every frame that held part of the
+/// selected text, when the dialog opened. Those ids are refused once another document is active,
+/// once Revert has replaced the document, or once the document has changed (Undo can give a new
+/// frame a stored id).
+fn text_frame_targets(app: &DesignApp, d: &Dialog) -> Result<Option<Value>, &'static str> {
+    let Some(ids) = d.fields.get("_targets").cloned() else { return Ok(typing_frame_ids(app)) };
+    let active = app.session.active().map(|doc| doc.identity_epoch);
+    if d.fields.get("_targetsDoc").and_then(Value::as_u64) != active {
+        return Err("the document the dialog opened on is no longer the active one");
+    }
+    if d.fields.get("_targetsRevision").and_then(Value::as_u64) != app.session.active().map(base_revision) {
+        return Err("the document changed after the dialog opened");
+    }
+    Ok(Some(ids))
+}
+
+/// In a native batch's `pdfImport` dialog: the paths chosen after its PDF, placed once it is confirmed.
+pub(crate) const PDF_IMPORT_REST: &str = "rest";
+
 /// File › Document Setup, filled from the document.
+/// The active document's ruler unit (picas without a document).
+fn doc_unit(app: &DesignApp) -> Unit {
+    app.session.active().map(|s| s.doc.settings.horizontal_units).unwrap_or(Unit::Picas)
+}
+
+/// Table › Go to Row…: opens on the target table's first selected row, numbered within its header,
+/// body or footer rows.
+pub fn open_go_to_row(app: &mut DesignApp) {
+    let Ok(t) = app.run("table.get", json!({"cells": false})) else { return };
+    let (h, f, r) = (count_at(&t, "headerRows"), count_at(&t, "footerRows"), count_at(&t["range"], "r0"));
+    let nr = t["rows"].as_array().map_or(0, Vec::len);
+    let (section, n) = if r < h {
+        ("header", r + 1)
+    } else if r >= nr.saturating_sub(f) {
+        ("footer", r + 1 - nr.saturating_sub(f))
+    } else {
+        ("body", r + 1 - h)
+    };
+    app.ui.dialog = Some(Dialog::new(
+        "goToRow",
+        json!({
+            "uid": app.session.active().map(|doc| doc.uid),
+            "story": t["story"],
+            "table": t["table"],
+            "section": section,
+            "row": n.to_string(),
+            "hasHeader": h > 0,
+            "hasFooter": f > 0
+        }),
+    ));
+}
+
+fn count_at(v: &Value, k: &str) -> usize {
+    v[k].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+}
+
+/// File › Place Contact Sheet…: bare numbers typed in the dialog are in the document's ruler unit
+/// (the defaults keep their explicit `pt`).
+pub fn open_contact_sheet(app: &mut DesignApp) {
+    app.ui.dialog = Some(contact_sheet_dialog(app, json!({})));
+}
+
+/// The Place Contact Sheet dialog with `fields`, its bare numbers in the document's ruler unit,
+/// for the menu and for `ui.dialog.open` alike.
+pub fn contact_sheet_dialog(app: &DesignApp, fields: Value) -> Dialog {
+    let mut d = Dialog::new("contactSheet", fields);
+    d.unit = doc_unit(app);
+    d
+}
+
+/// The document's vertical ruler unit: what a bare number means in a height field.
+fn doc_vertical_unit(app: &DesignApp) -> Unit {
+    app.session.active().map(|s| s.doc.settings.vertical_units).unwrap_or(Unit::Picas)
+}
+
+/// The Rectangle dialog a click with a frame tool opens: the width (points in `params`) shown in
+/// the horizontal ruler unit, the height in the vertical one, as Preferences › Units &
+/// Increments and the rulers' menus set them (#1964).
+pub fn frame_size_dialog(app: &DesignApp, params: Value) -> Dialog {
+    let mut d = Dialog::new("frameSize", params);
+    for (k, unit) in [("width", doc_unit(app)), ("height", doc_vertical_unit(app))] {
+        if let Some(v) = d.fields.get(k).and_then(Value::as_f64) {
+            d.fields.insert(k.into(), json!(format_measure(v, unit)));
+        }
+    }
+    d.unit = doc_unit(app);
+    d.vertical_unit = Some(doc_vertical_unit(app));
+    d
+}
+
+/// Layout › Create Guides…: guides go on every page of the spread in view (or of the parent
+/// spread being edited), as InDesign's do; "This page" narrows them to
+/// the page in view. The gutters are typed in the document's ruler unit.
+pub fn open_create_guides(app: &mut DesignApp) {
+    let unit = doc_unit(app);
+    let Some((spread, page)) = crate::canvas::current_spread_page(app) else { return };
+    let gutter = json!(format_measure(12.0, unit));
+    let mut d = Dialog::new(
+        "createGuides",
+        json!({"rows": 0, "columns": 0, "rowGutter": gutter, "columnGutter": gutter, "fitTo": "margins", "removeExisting": false,
+            "spread": serde_json::to_value(spread).unwrap_or(json!(0)), "page": page,
+            // InDesign puts the guides on both pages of a facing spread (and a parent spread is
+            // edited as a whole, so they show on every page that uses it).
+            "target": "spread",
+            "where": target_description(app, spread, page)}),
+    );
+    d.unit = unit;
+    app.ui.dialog = Some(d);
+}
+
+/// "Page 4" / "Pages 4–5" / "Parent A-Parent": what a dialog's target choice refers to.
+fn target_description(app: &DesignApp, spread: SpreadRef, page: usize) -> String {
+    let Some(st) = app.session.active() else { return String::new() };
+    match spread {
+        SpreadRef::Doc(si) => {
+            let first = st.doc.first_page_of_spread(si);
+            format!("page {}", app.session.page_label(first + page))
+        }
+        SpreadRef::Parent(pi) => {
+            let name = st.doc.parents.get(pi).and_then(|p| p.parent.as_ref()).map(|i| i.label()).unwrap_or_default();
+            format!("parent {name}")
+        }
+    }
+}
+
+/// Layout › Margins and Columns…: the margins and columns of the page in view (or of the parent
+/// spread while parents are edited), shown and typed in the document's ruler unit.
+pub fn open_margins_and_columns(app: &mut DesignApp) {
+    let unit = doc_unit(app);
+    let parent = crate::canvas::current_parent_page(app);
+    let cur = crate::canvas::current_page(app).unwrap_or(0);
+    let Some(st) = app.session.active() else { return };
+    let page = match parent {
+        Some((pi, qi)) => st.doc.parents.get(pi).and_then(|s| s.pages.get(qi)),
+        None => st.doc.page(cur),
+    };
+    let Some(pg) = page else { return };
+    let fm = |v: f64| json!(format_measure(v, unit));
+    // The pages of the spread in view: both pages of a facing spread.
+    let spread_pages: Vec<usize> = match parent {
+        Some((pi, _)) => (0..st.doc.parents.get(pi).map_or(0, |s| s.pages.len())).collect(),
+        None => st.doc.page_loc(cur).map_or_else(Vec::new, |(si, _)| {
+            let first = st.doc.first_page_of_spread(si);
+            (first..first + st.doc.spreads.get(si).map_or(0, |s| s.pages.len())).collect()
+        }),
+    };
+    let where_ = match parent {
+        Some((pi, qi)) => target_description(app, SpreadRef::Parent(pi), qi),
+        None => format!("page {}", app.session.page_label(cur)),
+    };
+    let mut f = json!({
+        "columns": pg.columns.count, "gutter": fm(pg.columns.gutter),
+        "marginTop": fm(pg.margins.top), "marginBottom": fm(pg.margins.bottom),
+        "marginInside": fm(pg.margins.inside), "marginOutside": fm(pg.margins.outside),
+        "adjustLayout": false, "page": cur, "spreadPages": spread_pages,
+        "target": if parent.is_some() { "spread" } else { "page" }, "where": where_,
+    });
+    if let Some((pi, qi)) = parent {
+        f["parent"] = json!(pi);
+        f["parentPage"] = json!(qi);
+    }
+    let mut d = Dialog::new("marginsAndColumns", f);
+    d.unit = unit;
+    app.ui.dialog = Some(d);
+}
+
+/// The margin fields of Margins and Columns: (key, label on a facing page, label on a single one).
+const MARGIN_FIELDS: [(&str, &str, &str); 4] = [
+    ("marginTop", "Top:", "Top:"),
+    ("marginBottom", "Bottom:", "Bottom:"),
+    ("marginInside", "Inside:", "Left:"),
+    ("marginOutside", "Outside:", "Right:"),
+];
+
+/// Linked margins: a margin changed since the dialog last looked (typed, or set over the control
+/// channel) is all four.
+fn link_margins(d: &mut Dialog) {
+    let now: Vec<String> = MARGIN_FIELDS.iter().map(|(k, _, _)| d.s(k)).collect();
+    let seen: Vec<String> = d.fields.get("_margins").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_else(|| now.clone());
+    let mut now = now;
+    if d.b("link")
+        && let Some(i) = now.iter().zip(&seen).position(|(a, b)| a != b)
+    {
+        let v = now[i].clone();
+        for (k, _, _) in &MARGIN_FIELDS {
+            d.fields.insert((*k).into(), json!(v));
+        }
+        now = vec![v; MARGIN_FIELDS.len()];
+    }
+    d.fields.insert("_margins".into(), json!(now));
+}
+
+/// The command params of the Margins and Columns or Create Guides dialog. A measure that does
+/// not parse is an error to show, never a silent 0.
+fn layout_dialog_params(d: &Dialog) -> Result<Value, String> {
+    let measure =
+        |key: &str, what: &str| d.m(key).filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("Enter a valid {what}, e.g. 12 or 12 mm."));
+    if d.id == "createGuides" {
+        let (row_gutter, column_gutter) = (measure("rowGutter", "gutter")?, measure("columnGutter", "gutter")?);
+        let mut p = json!({"rows": d.n("rows").unwrap_or(0.0).max(0.0) as u64, "columns": d.n("columns").unwrap_or(0.0).max(0.0) as u64,
+            "rowGutter": row_gutter, "columnGutter": column_gutter, "fitTo": d.s("fitTo"),
+            "removeExisting": d.b("removeExisting"), "spread": d.fields.get("spread").cloned().unwrap_or(json!(0))});
+        // Without `page` the command covers every page of the spread.
+        if d.s("target") != "spread" {
+            p["page"] = d.fields.get("page").cloned().unwrap_or(json!(0));
+        }
+        return Ok(p);
+    }
+    let mut v = Map::new();
+    for (k, key) in [("top", "marginTop"), ("bottom", "marginBottom"), ("inside", "marginInside"), ("outside", "marginOutside")] {
+        v.insert(k.into(), json!(measure(key, &format!("{k} value"))?));
+    }
+    let gutter = measure("gutter", "gutter value")?;
+    let mut p =
+        json!({"margins": v, "columns": d.n("columns").unwrap_or(1.0).max(1.0) as u64, "gutter": gutter, "adjustLayout": d.b("adjustLayout")});
+    let spread_pages: Vec<u64> =
+        d.fields.get("spreadPages").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    if let Some(pi) = d.fields.get("parent").and_then(Value::as_u64) {
+        p["parent"] = json!(pi);
+        p["pages"] =
+            if d.s("target") == "page" { json!([d.fields.get("parentPage").and_then(Value::as_u64).unwrap_or(0)]) } else { json!(spread_pages) };
+    } else {
+        match d.s("target").as_str() {
+            "all" => {}
+            "spread" if !spread_pages.is_empty() => p["pages"] = json!(spread_pages),
+            _ => p["pages"] = json!([d.fields.get("page").and_then(Value::as_u64).unwrap_or(0)]),
+        }
+    }
+    Ok(p)
+}
+
+/// Preview on: the change shows on the page (redone when a field changes) without an undo step;
+/// off, the page goes back.
+fn layout_dialog_preview(app: &mut DesignApp, d: &mut Dialog, cmd: &str, label: &str) {
+    let shown = d.fields.get(PREVIEWED).cloned();
+    if !d.b("preview") {
+        if shown.is_some() {
+            app.session.cancel_interaction();
+            d.fields.remove(PREVIEWED);
+            d.fields.remove("status");
+        }
+        return;
+    }
+    let params = match layout_dialog_params(d) {
+        Ok(p) => p,
+        Err(e) => {
+            d.fields.insert("status".into(), json!(e));
+            return;
+        }
+    };
+    if shown.as_ref() == Some(&params) {
+        return;
+    }
+    if shown.is_none()
+        && let Err(e) = app.session.begin_interaction(label)
+    {
+        d.fields.insert("status".into(), json!(e.to_string()));
+        return;
+    }
+    match app.session.preview(cmd, params.clone()) {
+        Ok(()) => d.fields.remove("status"),
+        Err(e) => d.fields.insert("status".into(), json!(e.to_string())),
+    };
+    d.fields.insert(PREVIEWED.into(), params);
+}
+
 pub fn open_document_setup(app: &mut DesignApp) {
     let Ok(cur) = app.session.execute("layout.documentSetup", &json!({})) else { return };
     let units = app.session.active().map(|s| s.doc.settings.horizontal_units).unwrap_or(Unit::Picas);
     let fm = |v: &Value| json!(format_measure(v.as_f64().unwrap_or(0.0), units));
     let mut f = json!({"intent": cur["intent"], "pages": cur["pages"], "startPage": cur["startPage"], "facingPages": cur["facingPages"],
-        "binding": cur["binding"], "width": fm(&cur["width"]), "height": fm(&cur["height"])});
-    for k in ["bleed", "slug"] {
-        for (i, e) in ["Top", "Bottom", "Inside", "Outside"].iter().enumerate() {
-            f[format!("{k}{e}")] = fm(&cur[k][i]);
+        "binding": cur["binding"], "width": fm(&cur["width"]), "height": fm(&cur["height"]), "units": units,
+        "primaryTextFrame": cur["primaryTextFrame"]});
+    for (k, values) in [
+        ("margin", ["top", "bottom", "inside", "outside"].map(|e| cur["margins"][e].clone())),
+        ("bleed", [0, 1, 2, 3].map(|i| cur["bleed"][i].clone())),
+        ("slug", [0, 1, 2, 3].map(|i| cur["slug"][i].clone())),
+    ] {
+        for (e, v) in SETUP_EDGES.iter().zip(&values) {
+            f[format!("{k}{e}")] = fm(v);
         }
+        let first = values[0].as_f64();
+        f[format!("{k}Linked")] = json!(values.iter().all(|v| v.as_f64() == first));
     }
-    app.ui.dialog = Some(Dialog::new("documentSetup", f));
+    // The margins as shown: OK applies them to every page only when they were edited.
+    f["marginsShown"] = json!(SETUP_EDGES.map(|e| f[format!("margin{e}")].clone()));
+    // The size as shown: OK sends it only when edited, so resized pages and parents keep theirs.
+    f["widthShown"] = f["width"].clone();
+    f["heightShown"] = f["height"].clone();
+    let mut d = Dialog::new("documentSetup", f);
+    d.unit = units;
+    app.ui.dialog = Some(d);
 }
 
-fn document_setup(app: &crate::DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    egui::Grid::new("ds").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Intent:"));
-        let cur = d.s("intent");
-        egui::ComboBox::from_id_salt("ds_intent")
-            .selected_text(match cur.as_str() {
-                "web" => crate::i18n::tr(&app.ui.language, "Web"),
-                "mobile" => crate::i18n::tr(&app.ui.language, "Mobile"),
-                _ => crate::i18n::tr(&app.ui.language, "Print"),
-            })
-            .width(110.0)
-            .show_ui(ui, |ui| {
-                for (v, l) in [("print", "Print"), ("web", "Web"), ("mobile", "Mobile")] {
-                    if ui.selectable_label(cur == v, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                        d.fields.insert("intent".into(), json!(v));
-                    }
-                }
-            });
-        ui.label("");
-        ui.label("");
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Number of Pages:"));
-        text_field(ui, d, "pages", 60.0);
-        check(ui, d, "facingPages", crate::i18n::tr(&app.ui.language, "Facing Pages"));
-        ui.label("");
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Start Page #:"));
-        text_field(ui, d, "startPage", 60.0);
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Binding:"));
-        let rtl = d.s("binding") == "rightToLeft";
-        egui::ComboBox::from_id_salt("ds_binding")
-            .selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, if rtl { "Right to Left" } else { "Left to Right" })))
-            .width(110.0)
-            .show_ui(ui, |ui| {
-                for (v, l) in [("leftToRight", "Left to Right"), ("rightToLeft", "Right to Left")] {
-                    if ui.selectable_label((v == "rightToLeft") == rtl, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                        d.fields.insert("binding".into(), json!(v));
-                    }
-                }
-            });
-        ui.end_row();
-    });
-    ui.add_space(8.0);
-    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Page Size")).font(semibold(12.0)));
-    let (w, h) = (d.m("width").unwrap_or(612.0), d.m("height").unwrap_or(792.0));
-    let preset =
-        designcraft_doc::build::PRESETS.iter().find(|p| (p.width - w).abs() < 0.5 && (p.height - h).abs() < 0.5).map_or("Custom", |p| p.name);
-    egui::Grid::new("ds_size").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Size:"));
-        egui::ComboBox::from_id_salt("ds_preset").selected_text(preset).width(140.0).show_ui(ui, |ui| {
-            for p in designcraft_doc::build::PRESETS {
-                if ui.selectable_label(p.name == preset, p.name).clicked() {
-                    d.fields.insert("width".into(), json!(format_measure(p.width, p.units)));
-                    d.fields.insert("height".into(), json!(format_measure(p.height, p.units)));
-                }
-            }
-        });
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Orientation:"));
-        ui.horizontal(|ui| {
-            for (portrait, l) in [(true, "Portrait"), (false, "Landscape")] {
-                if ui.selectable_label((h >= w) == portrait, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked()
-                    && (h >= w) != portrait
-                {
-                    let (fw, fh) = (d.s("width"), d.s("height"));
-                    d.fields.insert("width".into(), json!(fh));
-                    d.fields.insert("height".into(), json!(fw));
-                }
-            }
-        });
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Width:"));
-        text_field(ui, d, "width", 80.0);
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Height:"));
-        text_field(ui, d, "height", 80.0);
-        ui.end_row();
-    });
-    ui.add_space(8.0);
-    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Bleed and Slug")).font(semibold(12.0)));
-    egui::Grid::new("ds_bleed").num_columns(5).spacing([8.0, 6.0]).show(ui, |ui| {
-        ui.label("");
-        for e in ["Top", "Bottom", "Inside", "Outside"] {
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, e));
-        }
-        ui.end_row();
-        for (k, l) in [("bleed", "Bleed:"), ("slug", "Slug:")] {
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, l));
-            for e in ["Top", "Bottom", "Inside", "Outside"] {
-                text_field(ui, d, &format!("{k}{e}"), 60.0);
-            }
-            ui.end_row();
-        }
-    });
-    check(ui, d, "adjustLayout", crate::i18n::tr(&app.ui.language, "Adjust Layout (objects follow the new page size)"));
+/// The fields of File › File Info, in the order the dialog shows them, with their labels.
+const FILE_INFO_FIELDS: [(&str, &str); 6] = [
+    ("documentTitle", "Document Title:"),
+    ("author", "Author:"),
+    ("description", "Description:"),
+    ("keywords", "Keywords:"),
+    ("copyrightNotice", "Copyright Notice:"),
+    ("copyrightInfoUrl", "Copyright Info URL:"),
+];
+
+/// File › File Info, filled from the document. Keywords show as one line, separated by semicolons.
+pub fn open_file_info(app: &mut DesignApp) {
+    let Ok(cur) = app.session.execute("file.info.get", &json!({})) else { return };
+    let mut f = Map::new();
+    for (key, _) in FILE_INFO_FIELDS {
+        let v = match &cur[key] {
+            Value::Array(words) => words.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "),
+            v => v.as_str().unwrap_or_default().to_string(),
+        };
+        f.insert(key.into(), Value::String(v));
+    }
+    // The keywords as shown and as stored: OK sends them only when they were edited, and then a
+    // stored keyword holding a semicolon or comma that is still there whole stays one keyword.
+    let shown = f.get("keywords").cloned().unwrap_or_default();
+    f.insert("keywordsShown".into(), shown);
+    f.insert("keywordsStored".into(), cur["keywords"].clone());
+    // The document the fields belong to, should another one become active before OK.
+    f.insert("uid".into(), json!(app.session.active().map(|doc| doc.uid)));
+    app.ui.dialog = Some(Dialog::new("fileInfo", Value::Object(f)));
 }
 
-/// Preferences: a section list and the section's options. Application options always; units and
-/// increments when a document is open (InDesign keeps those with the document).
-fn preferences(app: &crate::DesignApp, ui: &mut egui::Ui, d: &mut Dialog, max_height: f32) {
-    let has_doc = d.fields.contains_key("horizontalUnits");
-    let sections: &[(&str, &str)] = if has_doc {
-        &[
-            ("general", "General"),
-            ("interface", "Interface"),
-            ("type", "Type"),
-            ("advancedType", "Advanced Type"),
-            ("composition", "Composition"),
-            ("units", "Units & Increments"),
-            ("grids", "Grids"),
-            ("guides", "Guides & Pasteboard"),
-            ("dictionary", "Dictionary"),
-            ("spelling", "Spelling"),
-            ("autocorrect", "Autocorrect"),
-            ("notes", "Notes"),
-            ("trackChanges", "Track Changes"),
-            ("storyEditor", "Story Editor Display"),
-            ("display", "Display Performance"),
-            ("black", "Appearance of Black"),
-            ("files", "File Handling"),
-        ]
-    } else {
-        &[
-            ("general", "General"),
-            ("interface", "Interface"),
-            ("type", "Type"),
-            ("composition", "Composition"),
-            ("spelling", "Spelling"),
-            ("autocorrect", "Autocorrect"),
-            ("notes", "Notes"),
-            ("trackChanges", "Track Changes"),
-            ("storyEditor", "Story Editor Display"),
-            ("display", "Display Performance"),
-            ("files", "File Handling"),
-        ]
+/// File Info's OK: every field the dialog holds, as typed (an empty one clears it); the keywords
+/// only when they were edited. A field that is not text (a keyword list, or `null` from
+/// `ui.dialog.open`) goes to `file.info` as it is. The fields go to the document the dialog was
+/// opened for, even when another one became active meanwhile, and the active document stays
+/// active; when the dialog's document has closed, nothing is stored.
+fn confirm_file_info(app: &mut DesignApp, d: &Dialog) -> Result<Value, String> {
+    let keywords_edited = d.fields.get("keywordsShown").and_then(Value::as_str) != Some(d.s("keywords").as_str());
+    let stored: Vec<String> = match d.fields.get("keywordsStored") {
+        Some(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => Vec::new(),
     };
-    let cur = d.s("section");
-    ui.horizontal_top(|ui| {
-        // Bound both panes independently so selecting a lower section keeps its options visible.
-        let height = max_height.min(440.0);
-        ui.set_min_height(240.0_f32.min(height));
-        ui.set_max_height(height);
-        ui.vertical(|ui| {
-            ui.set_width(150.0);
-            egui::ScrollArea::vertical().id_salt("preferences_sections").min_scrolled_height(1.0).max_height(height).show(ui, |ui| {
-                for (id, label) in sections {
-                    if ui.selectable_label(cur == *id, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, label))).clicked() {
-                        d.fields.insert("section".into(), json!(id));
-                    }
-                }
-            });
-        });
-        ui.separator();
-        ui.vertical(|ui| {
-            ui.set_min_width(300.0);
-            egui::ScrollArea::vertical().id_salt(("preferences_options", &cur)).min_scrolled_height(1.0).max_height(height).show(ui, |ui| match cur
-                .as_str()
-            {
-                "dictionary" => {
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "User Dictionary (this document)")).font(semibold(12.0)),
-                    ));
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Words, one per line:"));
-                    let mut t = d.s("userWords");
-                    if egui::ScrollArea::vertical()
-                        .max_height(170.0)
-                        .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut t).desired_rows(8).desired_width(280.0)))
-                        .inner
-                        .changed()
-                    {
-                        d.fields.insert("userWords".into(), json!(t));
-                    }
-                }
-                "spelling" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Dynamic Spelling")).font(semibold(12.0)));
-                    check(ui, d, "dynamicSpelling", crate::i18n::tr(&app.ui.language, "Enable Dynamic Spelling (underline misspelled words)"));
-                }
-                "autocorrect" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Options")).font(semibold(12.0)));
-                    check(ui, d, "autocorrect", crate::i18n::tr(&app.ui.language, "Enable Autocorrect"));
-                    ui.add_space(6.0);
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Misspelled word → Correction (one per line):"));
-                    let mut t = d.s("autocorrectText");
-                    if egui::ScrollArea::vertical()
-                        .max_height(150.0)
-                        .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut t).desired_rows(8).desired_width(280.0)))
-                        .inner
-                        .changed()
-                    {
-                        d.fields.insert("autocorrectText".into(), json!(t));
-                    }
-                }
-                "notes" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Options")).font(semibold(12.0)));
-                    check(ui, d, "showNoteAnchors", crate::i18n::tr(&app.ui.language, "Show Note Anchors in Layout View"));
-                }
-                "trackChanges" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Show")).font(semibold(12.0)));
-                    check(ui, d, "showAddedText", crate::i18n::tr(&app.ui.language, "Added Text (highlighted)"));
-                }
-                "storyEditor" => {
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Text Display Options")).font(semibold(12.0)),
-                    ));
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Font Size:"));
-                        let mut v = d.n("storyEditorSize").unwrap_or(14.0);
-                        if ui.add(egui::Slider::new(&mut v, 8.0..=36.0).step_by(1.0).suffix(" pt")).changed() {
-                            d.fields.insert("storyEditorSize".into(), json!(v));
-                        }
-                    });
-                }
-                "files" => {
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Document Recovery Data")).font(semibold(12.0)),
-                    ));
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Save recovery data every:"));
-                        let mut v = d.n("recoveryMinutes").unwrap_or(0.5);
-                        if ui.add(egui::DragValue::new(&mut v).range(0.1..=60.0).speed(0.1).suffix(" min")).changed() {
-                            d.fields.insert("recoveryMinutes".into(), json!(v));
-                        }
-                    });
-                }
-                "type" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Type Options")).font(semibold(12.0)));
-                    check(ui, d, "typographersQuotes", crate::i18n::tr(&app.ui.language, "Use Typographer's Quotes"));
-                    check(ui, d, "showFontNamesInEnglish", crate::i18n::tr(&app.ui.language, "Show Font Names in English"));
-                    ui.add_space(6.0);
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Smart Text Reflow")).font(semibold(12.0)),
-                    ));
-                    check(
-                        ui,
-                        d,
-                        "smartTextReflow",
-                        crate::i18n::tr(&app.ui.language, "Add and remove pages as the primary text frame's story grows and shrinks"),
-                    );
-                }
-                "composition" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Highlight")).font(semibold(12.0)));
-                    check(ui, d, "highlightKeeps", crate::i18n::tr(&app.ui.language, "Keep Violations"));
-                    check(ui, d, "highlightHj", crate::i18n::tr(&app.ui.language, "H&J Violations"));
-                    check(ui, d, "highlightCustomTracking", crate::i18n::tr(&app.ui.language, "Custom Tracking/Kerning"));
-                    check(ui, d, "highlightSubstitutedFonts", crate::i18n::tr(&app.ui.language, "Substituted Fonts"));
-                    if d.fields.contains_key("glyphFallback") {
-                        ui.add_space(6.0);
-                        crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Missing Glyphs")).font(semibold(12.0)));
-                        check(ui, d, "glyphFallback", crate::i18n::tr(&app.ui.language, "Draw Missing Glyphs from Fallback Fonts"));
-                    }
-                }
-                "advancedType" => {
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Character Settings")).font(semibold(12.0)),
-                    ));
-                    egui::Grid::new("pref_adv").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
-                        ui.label("");
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Size"));
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Position"));
-                        ui.end_row();
-                        for (k, l) in [("superscript", "Superscript:"), ("subscript", "Subscript:")] {
-                            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, l));
-                            for f in ["Size", "Position"] {
-                                ui.horizontal(|ui| {
-                                    text_field(ui, d, &format!("adv.{k}{f}"), 50.0);
-                                    ui.label("%");
-                                });
-                            }
-                            ui.end_row();
-                        }
-                    });
-                }
-                "black" => {
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Options for Black on RGB and Grayscale Devices")).font(semibold(12.0)),
-                    ));
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "On Screen:"));
-                        let rich = d.b("richBlack");
-                        egui::ComboBox::from_id_salt("pref_black")
-                            .selected_text(crate::rtl::widget(
-                                ui,
-                                crate::i18n::tr(
-                                    &app.ui.language,
-                                    if rich { "Display All Blacks as Rich Black" } else { "Display All Blacks Accurately" },
-                                ),
-                            ))
-                            .width(240.0)
-                            .show_ui(ui, |ui| {
-                                for (v, l) in [(false, "Display All Blacks Accurately"), (true, "Display All Blacks as Rich Black")] {
-                                    if ui.selectable_label(v == rich, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                                        d.fields.insert("richBlack".into(), json!(v));
-                                    }
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Printing / Exporting:"));
-                        let rich = d.b("richBlackOutput");
-                        egui::ComboBox::from_id_salt("pref_black_out")
-                            .selected_text(crate::rtl::widget(
-                                ui,
-                                crate::i18n::tr(
-                                    &app.ui.language,
-                                    if rich { "Output All Blacks as Rich Black" } else { "Output All Blacks Accurately" },
-                                ),
-                            ))
-                            .width(240.0)
-                            .show_ui(ui, |ui| {
-                                for (v, l) in [(false, "Output All Blacks Accurately"), (true, "Output All Blacks as Rich Black")] {
-                                    if ui.selectable_label(v == rich, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                                        d.fields.insert("richBlackOutput".into(), json!(v));
-                                    }
-                                }
-                            });
-                    });
-                    if d.fields.contains_key("overprintBlack") {
-                        ui.add_space(6.0);
-                        ui.label(crate::rtl::widget(
-                            ui,
-                            egui::RichText::new(crate::i18n::tr(&app.ui.language, "[Black] Overprint")).font(semibold(12.0)),
-                        ));
-                        check(ui, d, "overprintBlack", crate::i18n::tr(&app.ui.language, "Overprint [Black] Swatch at 100%"));
-                    }
-                }
-                "interface" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "UI Scaling")).font(semibold(12.0)));
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "UI Size:"));
-                        let mut v = d.n("uiScale").unwrap_or(100.0);
-                        if ui.add(egui::Slider::new(&mut v, 50.0..=200.0).step_by(5.0).suffix("%")).changed() {
-                            d.fields.insert("uiScale".into(), json!(v));
-                        }
-                    });
-                }
-                "grids" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Baseline Grid")).font(semibold(12.0)));
-                    egui::Grid::new("pref_bg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Color:"));
-                        color_field(ui, d, "bg.color");
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Start:"));
-                        text_field(ui, d, "bg.start", 80.0);
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Relative To:"));
-                        let cur = d.s("bg.relativeTo");
-                        egui::ComboBox::from_id_salt("bg_rel")
-                            .selected_text(crate::rtl::widget(
-                                ui,
-                                crate::i18n::tr(&app.ui.language, if cur == "topMargin" { "Top Margin" } else { "Top of Page" }),
-                            ))
-                            .show_ui(ui, |ui| {
-                                for (v, l) in [("topOfPage", "Top of Page"), ("topMargin", "Top Margin")] {
-                                    if ui.selectable_label(cur == v, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                                        d.fields.insert("bg.relativeTo".into(), json!(v));
-                                    }
-                                }
-                            });
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Increment Every:"));
-                        text_field(ui, d, "bg.increment", 80.0);
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "View Threshold:"));
-                        ui.horizontal(|ui| {
-                            text_field(ui, d, "bg.viewThreshold", 50.0);
-                            ui.label("%");
-                        });
-                        ui.end_row();
-                    });
-                    ui.add_space(6.0);
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Document Grid")).font(semibold(12.0)));
-                    egui::Grid::new("pref_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Color:"));
-                        color_field(ui, d, "grid.color");
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Horizontal Gridline Every:"));
-                        text_field(ui, d, "grid.horizontal", 80.0);
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Vertical Gridline Every:"));
-                        text_field(ui, d, "grid.vertical", 80.0);
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Subdivisions:"));
-                        text_field(ui, d, "grid.subdivisions", 50.0);
-                        ui.end_row();
-                    });
-                    check(ui, d, "grid.inBack", crate::i18n::tr(&app.ui.language, "Grids in Back"));
-                }
-                "guides" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Color")).font(semibold(12.0)));
-                    egui::Grid::new("pref_guides").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        for (k, l) in [("marginColor", "Margins:"), ("columnColor", "Columns:"), ("bleedColor", "Bleed:"), ("slugColor", "Slug:")] {
-                            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, l));
-                            color_field(ui, d, k);
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Pasteboard Options")).font(semibold(12.0)),
-                    ));
-                    egui::Grid::new("pref_pb").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Horizontal Margins:"));
-                        text_field(ui, d, "pasteboard.h", 80.0);
-                        ui.end_row();
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Vertical Margins:"));
-                        text_field(ui, d, "pasteboard.v", 80.0);
-                        ui.end_row();
-                    });
-                    ui.add_space(6.0);
-                    check(ui, d, "snap.alignEdges", "Align to Object Edges");
-                    check(ui, d, "snap.alignCenters", "Align to Object Centers");
-                    check(ui, d, "snap.dimensions", "Smart Dimensions");
-                    check(ui, d, "snap.spacing", "Smart Spacing");
-                    ui.horizontal(|ui| {
-                        ui.label("Snap to Zone");
-                        let mut zone = d.n("snap.zone").filter(|z| z.is_finite()).unwrap_or(4.0);
-                        if ui.add(egui::DragValue::new(&mut zone).speed(0.1)).changed() {
-                            d.fields.insert("snap.zone".into(), json!(zone));
-                        }
-                    });
-                }
-                "display" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Options")).font(semibold(12.0)));
-                    let cur = d.s("displayQuality");
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Default View:"));
-                        egui::ComboBox::from_id_salt("pref_dq")
-                            .selected_text(match cur.as_str() {
-                                "fast" => crate::i18n::tr(&app.ui.language, "Fast"),
-                                "typical" => crate::i18n::tr(&app.ui.language, "Typical"),
-                                _ => crate::i18n::tr(&app.ui.language, "High Quality"),
-                            })
-                            .show_ui(ui, |ui| {
-                                for (v, l) in [("fast", "Fast"), ("typical", "Typical"), ("high", "High Quality")] {
-                                    if ui.selectable_label(cur == v, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                                        d.fields.insert("displayQuality".into(), json!(v));
-                                    }
-                                }
-                            });
-                    });
-                }
-                "units" => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Ruler Units")).font(semibold(12.0)));
-                    egui::Grid::new("pref_units").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        for (key, label) in [("horizontalUnits", "Horizontal:"), ("verticalUnits", "Vertical:")] {
-                            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                            let cur: Unit = d.fields.get(key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-                            egui::ComboBox::from_id_salt(key)
-                                .selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, cur.label())))
-                                .width(140.0)
-                                .show_ui(ui, |ui| {
-                                    for u in Unit::ALL {
-                                        if ui
-                                            .selectable_label(u == cur, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, u.label())))
-                                            .clicked()
-                                        {
-                                            d.fields.insert(key.into(), json!(u));
-                                        }
-                                    }
-                                });
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.label(crate::rtl::widget(
-                        ui,
-                        egui::RichText::new(crate::i18n::tr(&app.ui.language, "Keyboard Increments")).font(semibold(12.0)),
-                    ));
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Cursor Key:"));
-                        text_field(ui, d, "keyboardIncrement", 80.0);
-                    });
-                }
-                _ => {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "When Scaling")).font(semibold(12.0)));
-                    check(ui, d, "scaleStrokes", crate::i18n::tr(&app.ui.language, "Include Stroke Weight"));
-                    ui.add_space(6.0);
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Transform")).font(semibold(12.0)));
-                    check(ui, d, "dimensionsIncludeStroke", crate::i18n::tr(&app.ui.language, "Dimensions Include Stroke Weight"));
-                    check(ui, d, "transformationsAreTotals", crate::i18n::tr(&app.ui.language, "Transformations are Totals"));
-                    ui.add_space(6.0);
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Page Numbering")).font(semibold(12.0)));
-                    check(ui, d, "absolutePageNumbers", crate::i18n::tr(&app.ui.language, "Absolute Numbering (instead of Section Numbering)"));
-                }
-            });
-        });
-    });
-}
-
-/// An `[r, g, b]` field edited with a colour button.
-fn color_field(ui: &mut egui::Ui, d: &mut Dialog, key: &str) {
-    let v: [u8; 3] = d.fields.get(key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or([128, 128, 128]);
-    let mut c = v;
-    if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
-        d.fields.insert(key.into(), json!(c));
+    let p: Map<String, Value> = FILE_INFO_FIELDS
+        .iter()
+        .filter(|(key, _)| d.fields.contains_key(*key))
+        .filter(|(key, _)| *key != "keywords" || keywords_edited)
+        .map(|(key, _)| {
+            let v = match d.fields.get(*key) {
+                Some(Value::String(s)) if *key == "keywords" => json!(designcraft_doc::file_info::parse_keywords_keeping(s, &stored)),
+                Some(v) => v.clone(),
+                None => Value::Null,
+            };
+            (key.to_string(), v)
+        })
+        .collect();
+    let uid = d.fields.get("uid").and_then(Value::as_u64);
+    let active = app.session.active().map(|doc| doc.uid);
+    if uid.is_none() || uid == active {
+        return app.run("file.info", Value::Object(p));
     }
-}
-
-fn check(ui: &mut egui::Ui, d: &mut Dialog, key: &str, label: &str) {
-    let mut b = d.b(key);
-    if ui.checkbox(&mut b, crate::rtl::widget(ui, label)).changed() {
-        d.fields.insert(key.into(), Value::Bool(b));
+    let index = |app: &DesignApp, uid: Option<u64>| app.session.documents().iter().position(|doc| Some(doc.uid) == uid);
+    let Some(i) = index(app, uid) else { return Ok(Value::Null) };
+    // Switching documents ends the active document's Data Merge preview; it is shown again after.
+    let preview = app.session.active().and_then(|doc| doc.preview_record);
+    app.run("file.activate", json!({"index": i}))?;
+    let r = app.run("file.info", Value::Object(p));
+    if let Some(back) = index(app, active) {
+        app.run("file.activate", json!({"index": back}))?;
+        if let Some(record) = preview {
+            app.run("data.preview", json!({"record": record}))?;
+        }
     }
+    r
 }
 
-pub fn show(app: &mut DesignApp, ctx: &egui::Context) {
-    let Some(mut d) = app.ui.dialog.clone() else { return };
-    let mut result: Option<bool> = None;
+/// The edges of Document Setup's margins, bleed and slug (field suffixes).
+const SETUP_EDGES: [&str; 4] = ["Top", "Bottom", "Inside", "Outside"];
+
+/// The units Document Setup shows its measures in (the document's horizontal units).
+fn setup_units(d: &Dialog) -> Unit {
+    d.fields.get("units").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(Unit::Picas)
+}
+
+/// A Document Setup measure in points, read as every dialog reads its measures.
+fn setup_measure(d: &Dialog, key: &str) -> Option<f64> {
+    d.m(key).filter(|v| v.is_finite())
+}
+
+/// Document Setup's OK: `layout.documentSetup` with what was typed; a value that can't be read is
+/// refused before anything changes. The margins (the first page's, shown) go to every page only
+/// when they were edited, and so does the size, so pages keep their own margins and sizes otherwise.
+fn confirm_document_setup(app: &mut DesignApp, d: &Dialog) -> Result<Value, String> {
+    let measure = |key: &str| setup_measure(d, key).ok_or_else(|| format!("{key}: not a measure"));
+    let edges = |group: &str| -> Result<Vec<f64>, String> { SETUP_EDGES.iter().map(|e| measure(&format!("{group}{e}"))).collect() };
+    let count = |key: &str| d.n(key).filter(|n| n.is_finite() && *n >= 1.0).map(|n| n as u64).ok_or_else(|| format!("{key}: a whole number from 1"));
+    let size = |key: &str| -> Result<Option<f64>, String> {
+        let v = measure(key)?;
+        Ok((d.fields.get(key) != d.fields.get(&format!("{key}Shown"))).then_some(v))
+    };
+    let margins = edges("margin")?;
+    let shown = d.fields.get("marginsShown").and_then(Value::as_array);
+    let edited = SETUP_EDGES.iter().enumerate().any(|(i, e)| shown.and_then(|s| s.get(i)) != d.fields.get(&format!("margin{e}")));
+    let mut p = json!({"intent": d.s("intent"), "pages": count("pages")?, "startPage": count("startPage")?, "facingPages": d.b("facingPages"),
+        "binding": d.s("binding"), "bleed": edges("bleed")?, "slug": edges("slug")?, "adjustLayout": d.b("adjustLayout")});
+    if let Some(w) = size("width")? {
+        p["width"] = json!(w);
+    }
+    if let Some(h) = size("height")? {
+        p["height"] = json!(h);
+    }
+    if edited {
+        p["margins"] = json!({"top": margins[0], "bottom": margins[1], "inside": margins[2], "outside": margins[3]});
+    }
+    app.run("layout.documentSetup", p)
+}
+
+/// The dialog's localized window title.
+pub(crate) fn dialog_title(app: &DesignApp, d: &Dialog) -> String {
     let alert_title = d.s("title");
     let title = match d.id.as_str() {
         "alert" => crate::i18n::tr(&app.ui.language, &alert_title),
         "ruby" => crate::i18n::tr(&app.ui.language, "Ruby"),
         "newDocument" => crate::i18n::tr(&app.ui.language, "New Document"),
         "frameSize" => crate::i18n::tr(&app.ui.language, "Rectangle"),
+        "goToRow" => crate::i18n::tr(&app.ui.language, "Go to Row"),
         "goToPage" => crate::i18n::tr(&app.ui.language, "Go to Page"),
-        "insertTable" => crate::i18n::tr(&app.ui.language, "Create Table"),
+        "insertPages" => crate::i18n::tr(&app.ui.language, "Insert Pages"),
+        "insertTable" => crate::i18n::tr(&app.ui.language, "Insert Table…").trim_end_matches('…').trim_end(),
+        // The menu items' translations (every language has them), without the ellipsis.
+        "convertTextToTable" => crate::i18n::tr(&app.ui.language, "Convert Text to Table…").trim_end_matches('…').trim_end(),
+        "convertTableToText" => crate::i18n::tr(&app.ui.language, "Convert Table to Text…").trim_end_matches('…').trim_end(),
+        "cellOptions" | "diagonalLines" => crate::i18n::tr(&app.ui.language, "Cell Options"),
+        "createGuides" => crate::i18n::tr(&app.ui.language, "Create Guides"),
+        "marginsAndColumns" => crate::i18n::tr(&app.ui.language, "Margins and Columns"),
         "textFrameOptions" => crate::i18n::tr(&app.ui.language, "Text Frame Options"),
+        "colorTheme" => crate::i18n::tr(&app.ui.language, "Color Theme"),
         "documentSetup" => crate::i18n::tr(&app.ui.language, "Document Setup"),
+        "fileInfo" => crate::i18n::tr(&app.ui.language, "File Info"),
+        // On a page that doesn't start a section yet, InDesign titles it New Section.
+        "numberingSection" if d.b("newSection") => crate::i18n::tr(&app.ui.language, "New Section"),
+        "numberingSection" => crate::i18n::tr(&app.ui.language, "Numbering & Section Options…").trim_end_matches('…'),
         "findChange" => crate::i18n::tr(&app.ui.language, "Find/Change"),
+        "paragraphStyleOptions" if d.b("new") => crate::i18n::tr(&app.ui.language, "New Paragraph Style"),
         "paragraphStyleOptions" => crate::i18n::tr(&app.ui.language, "Paragraph Style Options"),
+        "deleteParagraphStyle" => crate::i18n::tr(&app.ui.language, "Delete Paragraph Style"),
+        "characterStyleOptions" if d.b("new") => crate::i18n::tr(&app.ui.language, "New Character Style"),
         "characterStyleOptions" => crate::i18n::tr(&app.ui.language, "Character Style Options"),
+        "deleteCharacterStyle" => crate::i18n::tr(&app.ui.language, "Delete Character Style"),
         "footnoteOptions" => crate::i18n::tr(&app.ui.language, "Footnote Options"),
         "paragraphRules" => crate::i18n::tr(&app.ui.language, "Paragraph Rules"),
+        "paragraphLocal" => crate::i18n::tr(
+            &app.ui.language,
+            match d.s("section").as_str() {
+                "span" => "Span Columns",
+                "bullets" => "Bullets and Numbering",
+                "keep" => "Keep Options",
+                "nested" => "Drop Caps and Nested Styles",
+                "grep" => "GREP Styles",
+                _ => "Paragraph Borders and Shading",
+            },
+        ),
+        "justification" => crate::i18n::tr(&app.ui.language, "Justification"),
+        "hyphenation" => crate::i18n::tr(&app.ui.language, "Hyphenation Settings"),
         "insertXref" => crate::i18n::tr(&app.ui.language, "New Cross-Reference"),
         "findFont" => crate::i18n::tr(&app.ui.language, "Find/Replace Font"),
         "polygonSettings" => crate::i18n::tr(&app.ui.language, "Polygon Settings"),
         "userDictionary" => crate::i18n::tr(&app.ui.language, "User Dictionary"),
         "newWorkspace" => crate::i18n::tr(&app.ui.language, "New Workspace"),
         "closeDocument" => crate::i18n::tr(&app.ui.language, "Unsaved Changes"),
+        "idmlLoss" => crate::i18n::tr(&app.ui.language, "Save as IDML"),
+        "deletePages" => crate::i18n::tr(&app.ui.language, "Warning"),
+        "pagesPanelOptions" => crate::i18n::tr(&app.ui.language, "Panel Options"),
+        "parentOptions" => crate::i18n::tr(&app.ui.language, "Parent Options"),
+        "updateLink" => crate::i18n::tr(&app.ui.language, "Update Link"),
         "menus" => crate::i18n::tr(&app.ui.language, "Menu Customization"),
         "importOptions" => crate::i18n::tr(&app.ui.language, "Import Options"),
+        "loadStyles" => crate::i18n::tr(&app.ui.language, "Load Styles"),
         "fittingOptions" => crate::i18n::tr(&app.ui.language, "Frame Fitting Options"),
         "qrCode" => crate::i18n::tr(&app.ui.language, "Generate QR Code"),
         "preferences" => crate::i18n::tr(&app.ui.language, "Preferences"),
         "print" => crate::i18n::tr(&app.ui.language, "Print"),
+        "contactSheet" => crate::i18n::tr(&app.ui.language, "Place Contact Sheet"),
         "pdfImport" => crate::i18n::tr(&app.ui.language, "Place PDF"),
         "pdfExport" => crate::i18n::tr(&app.ui.language, "Export PDF"),
+        "epubExport" => crate::i18n::tr(&app.ui.language, "EPUB Export Options"),
         "colorSettings" => crate::i18n::tr(&app.ui.language, "Color Settings"),
         "layerOptions" => crate::i18n::tr(&app.ui.language, "Object Layer Options"),
-        "keyboardShortcuts" => crate::i18n::tr(&app.ui.language, "Keyboard Shortcuts"),
         "colorPicker" => crate::i18n::tr(&app.ui.language, "Color Picker"),
+        "swatchOptions" => crate::i18n::tr(&app.ui.language, "Swatch Options"),
+        "colorGroupOptions" => crate::i18n::tr(&app.ui.language, "Color Group Options"),
+        "layerSettings" => crate::i18n::tr(&app.ui.language, "Layer Options"),
+        crate::effects_dialog::ID => crate::i18n::tr(&app.ui.language, "Effects"),
+        crate::export_batch_dialog::ID => crate::i18n::tr(&app.ui.language, "Export Layouts and Versions"),
+        crate::package_dialog::ID => crate::i18n::tr(&app.ui.language, "Package"),
+        crate::package_dialog::INSTRUCTIONS => crate::i18n::tr(&app.ui.language, "Printing Instructions"),
+        crate::object_style_dialog::ID => crate::i18n::tr(&app.ui.language, crate::object_style_dialog::title(d)),
         id => match id.strip_prefix("cmd:").and_then(designcraft_engine::find_command) {
             Some(c) => crate::i18n::tr(&app.ui.language, c.label.trim_end_matches('…')),
             None => crate::i18n::tr(&app.ui.language, "Dialog"),
         },
     };
-    egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
-        let frame_margin = egui::Frame::popup(ui.style()).total_margin().sum();
-        let available = (ctx.content_rect().size() - frame_margin - egui::vec2(16.0, 16.0)).max(egui::Vec2::splat(1.0));
-        let preferred_width: f32 = match d.id.as_str() {
-            "alert" => 440.0,
-            "closeDocument" => 380.0,
-            "newDocument" if crate::i18n::is_rtl(&app.ui.language) => 380.0,
-            _ => 640.0,
-        };
-        let width = preferred_width.min(available.x);
-        ui.set_min_width(380.0_f32.min(width));
-        ui.set_max_width(width);
-        if crate::i18n::is_rtl(&app.ui.language) {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    crate::rtl::label(ui, egui::RichText::new(title).font(semibold(16.0)));
-                });
-            });
-        } else {
-            crate::rtl::label(ui, egui::RichText::new(title).font(semibold(16.0)));
+    title.to_string()
+}
+
+/// The labels of the dialog's accept and cancel buttons.
+pub(crate) fn footer_labels(app: &DesignApp, d: &Dialog) -> (String, &'static str) {
+    let ok_label = match d.id.as_str() {
+        "colorTheme" => crate::i18n::tr(&app.ui.language, "Add to Swatches").to_string(),
+        "closeDocument" => crate::i18n::tr(&app.ui.language, "  Save  ").to_string(),
+        "updateLink" => crate::i18n::tr(&app.ui.language, "  Update  ").to_string(),
+        "findFont" => crate::i18n::tr(&app.ui.language, "Replace All").to_string(),
+        "newDocument" => format!("  {}  ", crate::i18n::tr(&app.ui.language, "Create")),
+        crate::export_batch_dialog::ID => format!("  {}  ", crate::i18n::tr(&app.ui.language, "Export…")),
+        crate::package_dialog::ID => crate::i18n::tr(&app.ui.language, "Package…").to_string(),
+        crate::package_dialog::INSTRUCTIONS => crate::i18n::tr(&app.ui.language, "Continue").to_string(),
+        _ => crate::i18n::tr(&app.ui.language, "  OK  ").to_string(),
+    };
+    let cancel_label = match d.id.as_str() {
+        "newDocument" => "Close",
+        "findFont" => "Done",
+        _ => "Cancel",
+    };
+    (ok_label, cancel_label)
+}
+
+/// Draw the active localized dialog; open popups own Enter/Escape, and result handling drives confirm or cancel.
+pub fn show(app: &mut DesignApp, ctx: &egui::Context) {
+    show_in(app, ctx, true);
+}
+
+/// [`show`] for an app whose Ui is `enabled` or not: a framework dialog of a disabled app takes no input.
+pub fn show_in(app: &mut DesignApp, ctx: &egui::Context, enabled: bool) {
+    let shortcuts = app.ui.dialog.as_ref().is_some_and(|d| d.id == crate::shortcuts_dialog::DIALOG_ID);
+    if shortcuts || app.shortcut_dialog.is_some() {
+        // Also the frames after the dialog was closed from outside, and after another dialog took its place (its edits are
+        // cancelled): the framework dialog answers OK and Cancel inside a pass.
+        crate::shortcuts_dialog::show(app, ctx);
+        if shortcuts {
+            return;
         }
-        ui.add_space(10.0);
-        // Keep the title and action buttons outside the scrollable body. Oversized
-        // forms remain reachable at large UI scales, without shrinking their text.
-        let footer_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y);
-        let body_height = (available.y - ui.min_size().y - footer_height - 12.0 - 2.0 * ui.spacing().item_spacing.y).max(1.0);
-        egui::ScrollArea::both().id_salt(("dialog_body", &d.id)).min_scrolled_width(1.0).min_scrolled_height(1.0).max_width(width).max_height(body_height).show(ui, |ui| {
-        match d.id.as_str() {
-            "newDocument" => {
-                ui.horizontal(|ui| {
-                    ui.with_layout(if crate::i18n::is_rtl(&app.ui.language) { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) }, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Preset"));
-                    let cur = d.s("preset");
-                    egui::ComboBox::from_id_salt("preset").selected_text(&cur).width(180.0).show_ui(ui, |ui| {
-                        for p in designcraft_doc::build::PRESETS {
-                            if ui.selectable_label(cur == p.name, p.name).clicked() {
-                                d.fields.insert("preset".into(), json!(p.name));
-                                d.fields.insert("width".into(), json!(format_measure(p.width, p.units)));
-                                d.fields.insert("height".into(), json!(format_measure(p.height, p.units)));
-                                d.fields.insert("facingPages".into(), json!(p.intent == designcraft_doc::Intent::Print));
-                            }
-                        }
-                    });
-                    });
-                });
-                if crate::i18n::is_rtl(&app.ui.language) {
-                    // egui Grid currently supports LTR only. Use explicit RTL rows;
-                    // the numeric editors retain LTR alignment and logical values.
-                    for (first, key, second, other, toggle) in [
-                        ("Width", "width", "Height", "height", false),
-                        ("Pages", "pages", "Facing Pages", "facingPages", true),
-                        ("Columns", "columns", "Gutter", "gutter", false),
-                        ("Top", "marginTop", "Bottom", "marginBottom", false),
-                        ("Inside", "marginInside", "Outside", "marginOutside", false),
-                        ("Bleed", "bleed", "Primary Text Frame", "primaryTextFrame", true),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, first));
-                                text_field(ui, &mut d, key, 80.0);
-                                if toggle {
-                                    check(ui, &mut d, other, crate::i18n::tr(&app.ui.language, second));
-                                } else {
-                                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, second));
-                                    text_field(ui, &mut d, other, 80.0);
-                                }
-                            });
-                        });
-                    }
-                } else {
-                egui::Grid::new("nd").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Width"));
-                    text_field(ui, &mut d, "width", 80.0);
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Height"));
-                    text_field(ui, &mut d, "height", 80.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Pages"));
-                    text_field(ui, &mut d, "pages", 80.0);
-                    ui.label("");
-                    check(ui, &mut d, "facingPages", crate::i18n::tr(&app.ui.language, "Facing Pages"));
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Columns"));
-                    text_field(ui, &mut d, "columns", 80.0);
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Gutter"));
-                    text_field(ui, &mut d, "gutter", 80.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Top"));
-                    text_field(ui, &mut d, "marginTop", 80.0);
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Bottom"));
-                    text_field(ui, &mut d, "marginBottom", 80.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Inside"));
-                    text_field(ui, &mut d, "marginInside", 80.0);
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Outside"));
-                    text_field(ui, &mut d, "marginOutside", 80.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Bleed"));
-                    text_field(ui, &mut d, "bleed", 80.0);
-                    ui.label("");
-                    check(ui, &mut d, "primaryTextFrame", crate::i18n::tr(&app.ui.language, "Primary Text Frame"));
-                    ui.end_row();
-                });
-                }
-            }
-            "frameSize" => {
-                egui::Grid::new("fs").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Width"));
-                    text_field(ui, &mut d, "width", 90.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Height"));
-                    text_field(ui, &mut d, "height", 90.0);
-                    ui.end_row();
-                });
-            }
-            "findChange" => {
-                ui.horizontal(|ui| {
-                    for (label, grep) in [("Text", false), ("GREP", true)] {
-                        if ui.selectable_label(!d.b("objectMode") && d.b("grep") == grep, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, label))).clicked() {
-                            d.fields.insert("grep".into(), json!(grep));
-                            d.fields.insert("objectMode".into(), json!(false));
-                        }
-                    }
-                    if ui.selectable_label(d.b("objectMode"),crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Object"))).clicked() {
-                        d.fields.insert("objectMode".into(), json!(true));
-                    }
-                });
-                if d.b("objectMode") {
-                    // Find/Change › Object: objects by fill and kind; change their fill or opacity.
-                    let swatches: Vec<String> = app.session.active().map(|st| st.doc.swatches.iter().filter(|w| !w.hidden).map(|w| w.name.clone()).collect()).unwrap_or_default();
-                    egui::Grid::new("fco").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        for (key, label, any) in [("objFill", "Find fill:", "(any)"), ("objChangeFill", "Change fill to:", "(unchanged)")] {
-                            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                            let cur = d.s(key);
-                            egui::ComboBox::from_id_salt(key).selected_text(if cur.is_empty() { any } else { cur.as_str() }).width(180.0).show_ui(ui, |ui| {
-                                if ui.selectable_label(cur.is_empty(), crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, any))).clicked() {
-                                    d.fields.insert(key.into(), json!(""));
-                                }
-                                for w in &swatches {
-                                    if ui.selectable_label(*w == cur, w).clicked() {
-                                        d.fields.insert(key.into(), json!(w));
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        }
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Kind:"));
-                        let cur = d.s("objKind");
-                        egui::ComboBox::from_id_salt("objKind").selected_text(if cur.is_empty() { "(any)" } else { cur.as_str() }).show_ui(ui, |ui| {
-                            for v in ["", "text", "graphic", "shape", "line", "group"] {
-                                if ui.selectable_label(cur == v, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, if v.is_empty() { "(any)" } else { v }))).clicked() {
-                                    d.fields.insert("objKind".into(), json!(v));
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    });
-                    let mut crit = json!({});
-                    if !d.s("objFill").is_empty() {
-                        crit["fill"] = json!(d.s("objFill"));
-                    }
-                    if !d.s("objKind").is_empty() {
-                        crit["kind"] = json!(d.s("objKind"));
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Find All"))).clicked() {
-                            let n = app.run("find.objects", crit.clone()).ok().and_then(|r| r["ids"].as_array().map(Vec::len)).unwrap_or(0);
-                            d.fields.insert("status".into(), json!(format!("{n} found")));
-                        }
-                        if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Change All"))).clicked() && !d.s("objChangeFill").is_empty() {
-                            let mut p = crit.clone();
-                            p["change"] = json!({"fill": d.s("objChangeFill")});
-                            let n = app.run("find.changeObjects", p).ok().and_then(|r| r["changed"].as_u64()).unwrap_or(0);
-                            d.fields.insert("status".into(), json!(format!("{n} changed")));
-                        }
-                    });
-                    ui.label(d.s("status"));
-                } else {
-                egui::Grid::new("fc").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Find what:"));
-                    text_field(ui, &mut d, "find", 260.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Change to:"));
-                    text_field(ui, &mut d, "change", 260.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Search:"));
-                    let cur = d.s("scope");
-                    egui::ComboBox::from_id_salt("fcscope").selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, &cur))).show_ui(ui, |ui| {
-                        for v in ["document", "story", "selection"] {
-                            if ui.selectable_label(cur == v, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, v))).clicked() {
-                                d.fields.insert("scope".into(), json!(v));
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-                ui.horizontal(|ui| {
-                    check(ui, &mut d, "caseSensitive", crate::i18n::tr(&app.ui.language, "Case sensitive"));
-                    check(ui, &mut d, "wholeWord", crate::i18n::tr(&app.ui.language, "Whole word"));
-                });
-                ui.horizontal(|ui| {
-                    let params0 = json!({"find": d.s("find"), "change": d.s("change"), "grep": d.b("grep"), "caseSensitive": d.b("caseSensitive"), "wholeWord": d.b("wholeWord"), "scope": d.s("scope")});
-                    let params = || params0.clone();
-                    if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Find Next"))).clicked() {
-                        let r = app.run("find.next", params());
-                        let msg = match r {
-                            Ok(Value::Null) => "No matches".to_string(),
-                            Ok(_) => "Found".to_string(),
-                            Err(e) => e,
-                        };
-                        d.fields.insert("status".into(), json!(msg));
-                    }
-                    if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Change All"))).clicked() {
-                        let msg = match app.run("find.change", params()) {
-                            Ok(v) => format!("{} replacement(s) made", v["count"]),
-                            Err(e) => e,
-                        };
-                        d.fields.insert("status".into(), json!(msg));
-                    }
-                    if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Count"))).clicked() {
-                        let msg = match app.run("find.find", params()) {
-                            Ok(v) => format!("{} match(es)", v.as_array().map(|a| a.len()).unwrap_or(0)),
-                            Err(e) => e,
-                        };
-                        d.fields.insert("status".into(), json!(msg));
-                    }
-                });
-                if let Some(st) = d.fields.get("status").and_then(Value::as_str) {
-                    ui.label(egui::RichText::new(st).color(crate::theme::Tokens::get(ui.ctx()).text_dim));
-                }
-                }
-            }
-            "paragraphStyleOptions" => paragraph_style_options(app, ui, &mut d),
-            "characterStyleOptions" => character_style_options(app, ui, &mut d),
-            "footnoteOptions" => footnote_options(app, ui, &mut d),
-            "paragraphRules" => {
-                let current = d.fields.get("current").cloned().unwrap_or_default();
-                paragraph_rules(app, ui, &mut d, "", &current);
-            }
-            "insertXref" => insert_xref(app, ui, &mut d),
-            "findFont" => find_font(app, ui, &mut d),
-            "colorPicker" => color_picker(ui, &mut d),
-            "preferences" => preferences(app, ui, &mut d, body_height),
-            "print" => print_dialog(app, ui, &mut d),
-            "pdfImport" => {
-                ui.label(egui::RichText::new(if d.b("async") { d.s("name") } else { d.s("path") }).size(11.0));
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Page (1–{count}):").replace("{count}", &d.n("pages").unwrap_or(1.0).to_string()));
-                    text_field(ui, &mut d, "page", 60.0);
-                });
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Crop to:"));
-                    let cur = d.s("crop");
-                    let label = |v: &str| match v {
-                        "trim" => crate::i18n::tr(&app.ui.language, "Trim"),
-                        "bleed" => crate::i18n::tr(&app.ui.language, "Bleed"),
-                        "art" => crate::i18n::tr(&app.ui.language, "Art"),
-                        "media" => crate::i18n::tr(&app.ui.language, "Media"),
-                        _ => crate::i18n::tr(&app.ui.language, "Crop"),
-                    };
-                    egui::ComboBox::from_id_salt("pdf_crop").selected_text(crate::rtl::widget(ui, label(&cur))).show_ui(ui, |ui| {
-                        for v in ["crop", "trim", "bleed", "art", "media"] {
-                            if ui.selectable_label(label(&cur) == label(v), label(v)).clicked() {
-                                d.fields.insert("crop".into(), json!(v));
-                            }
-                        }
-                    });
-                });
-            }
-            "layerOptions" => {
-                let mut layers = d.fields.get("layers").and_then(Value::as_array).cloned().unwrap_or_default();
-                if layers.is_empty() {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "This PDF has no layers."));
-                }
-                for l in &mut layers {
-                    let mut on = l["visible"].as_bool().unwrap_or(true);
-                    if ui.checkbox(&mut on, l["name"].as_str().unwrap_or("")).changed() {
-                        l["visible"] = json!(on);
-                    }
-                }
-                d.fields.insert("layers".into(), json!(layers));
-            }
-            "colorSettings" => {
-                let profiles = d.fields.get("profiles").and_then(Value::as_array).cloned().unwrap_or_default();
-                egui::Grid::new("color_settings").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    for (key, label, kind) in [("rgb", "RGB:", "rgb"), ("cmyk", "CMYK:", "cmyk")] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                        let cur = d.s(key);
-                        egui::ComboBox::from_id_salt(("ws", key)).selected_text(&cur).width(260.0).show_ui(ui, |ui| {
-                            for pr in profiles.iter().filter(|p| p["kind"] == kind) {
-                                let name = pr["name"].as_str().unwrap_or("");
-                                if ui.selectable_label(name == cur, name).clicked() {
-                                    d.fields.insert(key.into(), json!(name));
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    }
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Intent:"));
-                    let cur = d.s("intent");
-                    egui::ComboBox::from_id_salt("ws_intent")
-                        .selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, designcraft_color::cms::Intent::parse(&cur).map_or("", |i| i.label()))))
-                        .show_ui(ui, |ui| {
-                            for i in designcraft_color::cms::Intent::ALL {
-                                if ui.selectable_label(i.id() == cur, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, i.label()))).clicked() {
-                                    d.fields.insert("intent".into(), json!(i.id()));
-                                }
-                            }
-                        });
-                    ui.end_row();
-                });
-                check(ui, &mut d, "bpc", crate::i18n::tr(&app.ui.language, "Use Black Point Compensation"));
-                if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Load Profile…"))).clicked()
-                    && let Some(path) = app.services.pick_open.as_mut().and_then(|f| f("icc"))
-                {
-                    match app.session.execute("color.loadProfile", &json!({"path": path})) {
-                        Ok(_) => {
-                            let f = app.session.execute("color.settings", &json!({})).unwrap_or_default();
-                            d.fields.insert("profiles".into(), f["profiles"].clone());
-                        }
-                        Err(e) => app.status(format!("Color Settings: {e}")),
-                    }
-                }
-            }
-            "keyboardShortcuts" => keyboard_shortcuts(app, ui, &mut d),
-            "userDictionary" => user_dictionary(app, ui, &mut d),
-            "menus" => {
-                text_field(ui, &mut d, "query", 260.0);
-                let q = d.s("query").to_lowercase();
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for (menu, label) in crate::menus::all_menu_items().into_iter().filter(|(m, l)| q.is_empty() || m.to_lowercase().contains(&q) || l.to_lowercase().contains(&q)) {
-                        let key = crate::menus::menu_key(&menu, &label);
-                        let mut visible = !app.ui.hidden_menu_items.contains(&key);
-                        if ui.checkbox(&mut visible, crate::rtl::widget(ui, format!("{} › {}", crate::i18n::tr(&app.ui.language, &menu), crate::i18n::tr(&app.ui.language, &label)))).changed() {
-                            let _ = app.run("window.hideMenuItem", json!({"item": key, "hidden": !visible}));
-                        }
-                    }
-                });
-            }
-            "importOptions" => {
-                ui.label(egui::RichText::new(d.s("path")).size(10.5));
-                check(ui, &mut d, "removeStyles", crate::i18n::tr(&app.ui.language, "Remove Styles and Formatting from Text and Tables"));
-                if !d.b("removeStyles") {
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Style Name Conflicts")).font(semibold(12.0)));
-                    let conflicts: Vec<String> = d.fields.get("conflicts").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                    ui.label(if conflicts.is_empty() { crate::i18n::tr(&app.ui.language, "No conflicts").to_string() } else { format!("{} conflict(s): {}", conflicts.len(), conflicts.join(", ")) });
-                    let cur = d.s("styleConflicts");
-                    ui.horizontal(|ui| {
-                        for (v, l) in [("useExisting", "Use Document Style Definition"), ("redefine", "Redefine Document Style"), ("autoRename", "Auto Rename")] {
-                            if ui.radio(cur == v, l).clicked() {
-                                d.fields.insert("styleConflicts".into(), json!(v));
-                            }
-                        }
-                    });
-                    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Style Mapping")).font(semibold(12.0)));
-                    let names: Vec<String> = app.session.active().map(|s| s.doc.styles.paragraph.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-                    let imported: Vec<String> = d.fields.get("styles").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        egui::Grid::new("imp_map").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                            for w in &imported {
-                                ui.label(w);
-                                let mapped = d.fields.get("map").and_then(|m| m.get(w)).and_then(Value::as_str).unwrap_or("").to_string();
-                                let shown = if mapped.is_empty() { "(import)".to_string() } else { mapped.clone() };
-                                egui::ComboBox::from_id_salt(("imp_map", w)).selected_text(crate::rtl::widget(ui, &shown)).width(170.0).show_ui(ui, |ui| {
-                                    if ui.selectable_label(mapped.is_empty(),crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "(import)"))).clicked()
-                                        && let Some(m) = d.fields.get_mut("map").and_then(Value::as_object_mut)
-                                    {
-                                        m.remove(w);
-                                    }
-                                    for n in &names {
-                                        if ui.selectable_label(*n == mapped, n).clicked()
-                                            && let Some(m) = d.fields.get_mut("map").and_then(Value::as_object_mut)
-                                        {
-                                            m.insert(w.clone(), json!(n));
-                                        }
-                                    }
-                                });
-                                ui.end_row();
-                            }
-                        });
-                    });
-                }
-            }
-            "closeDocument" => {
-                let text = crate::i18n::tr(&app.ui.language, "“{}” has changes that are not saved. Save them before closing?").replace("{}", &d.s("title"));
-                crate::rtl::label(ui, text);
-            }
-            "newWorkspace" => {
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Name:"));
-                    text_field(ui, &mut d, "name", 220.0);
-                });
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Saves which bars show and where the panels are.")).size(10.5));
-            }
-            "fittingOptions" => {
-                check(ui, &mut d, "autoFit", crate::i18n::tr(&app.ui.language, "Auto-Fit"));
-                ui.add_space(4.0);
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Content Fitting")).font(semibold(12.0)));
-                let cur = d.s("fitting");
-                let label = |v: &str| match v {
-                    "fillProportionally" => crate::i18n::tr(&app.ui.language, "Fill Frame Proportionally"),
-                    "fitProportionally" => crate::i18n::tr(&app.ui.language, "Fit Content Proportionally"),
-                    "fitContentToFrame" => crate::i18n::tr(&app.ui.language, "Fit Content to Frame"),
-                    "centerContent" => crate::i18n::tr(&app.ui.language, "Center Content"),
-                    _ => crate::i18n::tr(&app.ui.language, "None"),
-                };
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Fitting:"));
-                    egui::ComboBox::from_id_salt("ff_fit").selected_text(crate::rtl::widget(ui, label(&cur))).width(200.0).show_ui(ui, |ui| {
-                        for v in ["none", "fillProportionally", "fitProportionally", "fitContentToFrame", "centerContent"] {
-                            if ui.selectable_label(cur == v, crate::rtl::widget(ui, label(v))).clicked() {
-                                d.fields.insert("fitting".into(), json!(v));
-                            }
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Align From:"));
-                    let a = d.n("align").unwrap_or(4.0) as u8;
-                    egui::Grid::new("ff_align").spacing([2.0, 2.0]).show(ui, |ui| {
-                        for row in 0..3u8 {
-                            for col in 0..3u8 {
-                                let i = row * 3 + col;
-                                let (r, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
-                                let c = ui.visuals().text_color();
-                                if a == i {
-                                    ui.painter().rect_filled(r.shrink(2.0), 1.0, c);
-                                } else {
-                                    ui.painter().rect_stroke(r.shrink(3.0), 1.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Inside);
-                                }
-                                if resp.clicked() {
-                                    d.fields.insert("align".into(), json!(i));
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Crop Amount")).font(semibold(12.0)));
-                egui::Grid::new("ff_crop").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-                    for (k, l) in [("cropTop", "Top:"), ("cropLeft", "Left:")] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, l));
-                        text_field(ui, &mut d, k, 70.0);
-                    }
-                    ui.end_row();
-                    for (k, l) in [("cropBottom", "Bottom:"), ("cropRight", "Right:")] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, l));
-                        text_field(ui, &mut d, k, 70.0);
-                    }
-                    ui.end_row();
-                });
-            }
-            "qrCode" => {
-                let cur = d.s("type");
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Type:"));
-                    let label = |v: &str| match v {
-                        "text" => crate::i18n::tr(&app.ui.language, "Plain Text"),
-                        "sms" => crate::i18n::tr(&app.ui.language, "Text Message"),
-                        "email" => crate::i18n::tr(&app.ui.language, "Email"),
-                        "vcard" => crate::i18n::tr(&app.ui.language, "Business Card"),
-                        _ => crate::i18n::tr(&app.ui.language, "Web Hyperlink"),
-                    };
-                    egui::ComboBox::from_id_salt("qr_type").selected_text(crate::rtl::widget(ui, label(&cur))).width(160.0).show_ui(ui, |ui| {
-                        for v in ["url", "text", "sms", "email", "vcard"] {
-                            if ui.selectable_label(cur == v, crate::rtl::widget(ui, label(v))).clicked() {
-                                d.fields.insert("type".into(), json!(v));
-                            }
-                        }
-                    });
-                });
-                let fields: &[(&str, &str)] = match cur.as_str() {
-                    "sms" => &[("number", "Cell Number:"), ("message", "Message:")],
-                    "email" => &[("to", "Email Address:"), ("subject", "Subject:"), ("body", "Message:")],
-                    "vcard" => &[("name", "Name:"), ("org", "Organization:"), ("phone", "Phone:"), ("email", "Email:"), ("url", "URL:")],
-                    "text" => &[("content", "Text:")],
-                    _ => &[("content", "URL:")],
-                };
-                egui::Grid::new("qr_fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    for (k, l) in fields {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, l));
-                        text_field(ui, &mut d, k, 260.0);
-                        ui.end_row();
-                    }
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Color:"));
-                    text_field(ui, &mut d, "color", 160.0);
-                    ui.end_row();
-                });
-            }
-            "polygonSettings" => {
-                egui::Grid::new("poly").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Number of Sides:"));
-                    text_field(ui, &mut d, "sides", 60.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Star Inset:"));
-                    ui.horizontal(|ui| {
-                        text_field(ui, &mut d, "starInset", 60.0);
-                        ui.label("%");
-                    });
-                    ui.end_row();
-                });
-            }
-            STEP_AND_REPEAT => step_and_repeat_dialog(app, ui, &mut d),
-            id if id.starts_with("cmd:") => command_form(app, ui, &mut d),
-            "goToPage" => {
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Page"));
-                    text_field(ui, &mut d, "page", 80.0);
-                });
-            }
-            "ruby" => {
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Ruby:"));
-                    text_field(ui, &mut d, "text", 200.0);
-                });
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Set over the selected text; empty removes it.")).size(11.0));
-            }
-            "insertTable" => {
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Table Dimensions")).font(semibold(12.0)));
-                egui::Grid::new("ins_table").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Body Rows"));
-                    text_field(ui, &mut d, "bodyRows", 60.0);
-                    crate::rtl::label(ui, crate::i18n::tr_context(&app.ui.language, "Columns", "table"));
-                    text_field(ui, &mut d, "columns", 60.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Header Rows"));
-                    text_field(ui, &mut d, "headerRows", 60.0);
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Footer Rows"));
-                    text_field(ui, &mut d, "footerRows", 60.0);
-                    ui.end_row();
-                });
-            }
-            "textFrameOptions" => {
-                seed_text_frame_options(app, &mut d);
-                text_frame_options_dialog(app, ui, &mut d);
-            }
-            "documentSetup" => document_setup(app, ui, &mut d),
-            "pdfExport" => pdf_export(app, ui, &mut d),
-            "alert" => {
-                let file = d.s("file");
-                if !file.is_empty() {
-                    crate::rtl::label(ui, egui::RichText::new(crate::rtl::isolate(&file)).font(semibold(13.0)));
-                    ui.add_space(4.0);
-                }
-                crate::rtl::label(ui, d.s("message"));
-            }
-            _ => {}
-        }
-        });
-        ui.add_space(12.0);
-        let ok_label = if d.id == "closeDocument" { "  Save  " } else { "  OK  " };
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(crate::rtl::widget(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, ok_label)).color(egui::Color32::WHITE)))
-                            .fill(crate::theme::Tokens::get(ui.ctx()).accent_strong),
-                    )
-                    .clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
-                    result = Some(true);
-                }
-                // An alert only has OK.
-                let cancel = d.id != "alert" && ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Cancel"))).clicked();
-                if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    result = Some(false);
-                }
-                if d.id == "closeDocument" && ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Don't Save"))).clicked() {
-                    d.fields.insert("discard".into(), json!(true));
-                    result = Some(true);
-                }
-            });
-        });
-    });
-    app.ui.dialog = Some(d);
-    match result {
-        Some(true) => {
-            let _ = confirm(app);
-        }
-        Some(false) => cancel(app),
-        None => {}
+    }
+    if app.ui.dialog.as_ref().is_some_and(|d| d.id == "numberingSection") {
+        crate::section_options::show_framework(app, ctx);
+        return;
+    }
+    if let Some(form) = app.ui.dialog.as_ref().and_then(|d| framework::form(&d.id)) {
+        framework::show(app, ctx, form, enabled);
     }
 }
 
+/// Cell Options keys (`table.getCellStroke` names) and whether each belongs to the stroke.
+const CELL_OPTION_KEYS: [(&str, bool); 8] =
+    [("weight", true), ("type", true), ("color", true), ("tint", true), ("gapColor", true), ("gapTint", true), ("fill", false), ("fillTint", false)];
+
+/// Table › Cell Options › Strokes and Fills… for the target cells. The fields start from the
+/// cells' values (`seed`); OK applies the fields that differ from it.
+pub fn open_cell_options(app: &mut DesignApp) -> Result<Value, String> {
+    let edges = crate::panels::cell_stroke::edges_param(&[true; 6]);
+    let cur = app.session.execute("table.getCellStroke", &json!({"edges": edges})).map_err(|e| e.to_string())?;
+    let mut fields = Map::new();
+    for (k, _) in CELL_OPTION_KEYS {
+        fields.insert(k.into(), cur[k].clone());
+    }
+    fields.insert("seed".into(), Value::Object(fields.clone()));
+    fields.insert("edges".into(), edges);
+    app.ui.dialog = Some(Dialog::new("cellOptions", Value::Object(fields)));
+    Ok(Value::Null)
+}
+
+/// Cell Options with a new edge choice: the stroke fields the user hasn't changed show the
+/// chosen edges' values, and every stroke field's seed becomes those values, so OK applies
+/// exactly the fields that differ from what the chosen edges show.
+fn cell_options_edges_changed(app: &mut DesignApp, d: &mut Dialog, edges: &crate::panels::cell_stroke::Edges) {
+    d.fields.insert("edges".into(), crate::panels::cell_stroke::edges_param(edges));
+    let cur = crate::panels::cell_stroke::current(app, edges);
+    let mut seed = d.fields.get("seed").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (k, stroke) in CELL_OPTION_KEYS {
+        if !stroke {
+            continue;
+        }
+        let v = cur.get(k).cloned().unwrap_or(Value::Null);
+        // Null shows mixed values; the user can't type it.
+        let field = d.fields.get(k).filter(|f| !f.is_null());
+        if field.is_none_or(|f| same_cell_value(seed.get(k), k, f)) {
+            d.fields.insert(k.into(), v.clone());
+        }
+        seed.insert(k.into(), v);
+    }
+    d.fields.insert("seed".into(), Value::Object(seed));
+}
+
+/// Whether the dialog field `k` holds the cells' value `seed`. The Type list picks a stroke type
+/// by name (`"solid"`), and the cells' value is the type itself (`{"kind": "solid"}`).
+fn same_cell_value(seed: Option<&Value>, k: &str, v: &Value) -> bool {
+    seed == Some(v) || (k == "type" && v.as_str().is_some_and(|name| seed == Some(&json!({"kind": name}))))
+}
+
+/// Apply the Cell Options fields that differ from the cells' values, as one `table.setCell`.
+fn confirm_cell_options(app: &mut DesignApp, d: &Dialog) -> Result<Value, String> {
+    let seed = d.fields.get("seed").cloned().unwrap_or(Value::Null);
+    let mut stroke = Map::new();
+    let mut params = Map::new();
+    for (k, is_stroke) in CELL_OPTION_KEYS {
+        let Some(v) = d.fields.get(k).filter(|v| !v.is_null() && !same_cell_value(seed.get(k), k, v)) else { continue };
+        match (is_stroke, k) {
+            (true, _) => {
+                stroke.insert(k.into(), v.clone());
+            }
+            (false, "fillTint") => {
+                params.insert("tint".into(), v.clone());
+            }
+            _ => {
+                params.insert(k.into(), v.clone());
+            }
+        }
+    }
+    if !stroke.is_empty() {
+        stroke.insert("edges".into(), d.fields.get("edges").cloned().unwrap_or(json!("all")));
+        params.insert("stroke".into(), Value::Object(stroke));
+    }
+    if params.is_empty() {
+        return Ok(Value::Null);
+    }
+    app.run("table.setCell", Value::Object(params))
+}
+
+/// The line buttons of Cell Options › Diagonal Lines: the `diagonal.lines` name and its label.
+const DIAGONAL_LINES: [(&str, &str); 4] = [
+    ("none", "No Diagonal Lines"),
+    ("topLeft", "Diagonal Line from Top Left to Bottom Right"),
+    ("topRight", "Diagonal Line from Top Right to Bottom Left"),
+    ("crossed", "Crossed Diagonal Lines"),
+];
+
+/// Cell Options › Diagonal Lines keys (`table.getCellDiagonal` names).
+const DIAGONAL_KEYS: [&str; 8] = ["lines", "weight", "type", "color", "tint", "gapColor", "gapTint", "inFront"];
+
+/// Table › Cell Options › Diagonal Lines… for the target cells. The fields start from the
+/// cells' values (`seed`); OK applies the fields that differ from it. The dialog keeps the
+/// document it opened in (`document`: uid and identity epoch, and `Dialog::contents`) and its
+/// target cells (`cells`).
+pub fn open_diagonal_lines(app: &mut DesignApp) -> Result<Value, String> {
+    app.ui.dialog = Some(diagonal_lines_dialog(app, Value::Null)?);
+    Ok(Value::Null)
+}
+
+/// The Diagonal Lines dialog for the target cells, with the `DIAGONAL_KEYS` values in `params`
+/// (from `ui.dialog.open`) entered in place of the cells' values.
+pub fn diagonal_lines_dialog(app: &mut DesignApp, params: Value) -> Result<Dialog, String> {
+    let cur = app.session.execute("table.getCellDiagonal", &json!({})).map_err(|e| e.to_string())?;
+    let st = app.session.active().ok_or("no document open")?;
+    let document = json!({"uid": st.uid, "epoch": st.identity_epoch});
+    let contents = st.doc.clone();
+    let mut fields = Map::new();
+    for k in DIAGONAL_KEYS {
+        fields.insert(k.into(), cur[k].clone());
+    }
+    fields.insert("seed".into(), Value::Object(fields.clone()));
+    for k in DIAGONAL_KEYS {
+        if let Some(v) = params.get(k) {
+            fields.insert(k.into(), v.clone());
+        }
+    }
+    fields.insert("document".into(), document);
+    fields.insert("cells".into(), json!({"story": cur["story"], "table": cur["table"], "rows": cur["rows"], "cols": cur["cols"]}));
+    let mut d = Dialog::new("diagonalLines", Value::Object(fields));
+    d.contents = Some(contents);
+    Ok(d)
+}
+
+/// Where the document a Diagonal Lines dialog opened in is now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiagonalLinesDocument {
+    /// Active and unchanged since the dialog opened.
+    Ready,
+    /// Open, but another document is active.
+    Inactive,
+    /// Active, but edited since the dialog opened: the saved cell range may name other cells.
+    Changed,
+    /// Closed or reverted.
+    Gone,
+}
+
+/// An edit gives the document new contents, and a selection change keeps them. The dialog holds
+/// the contents it opened with, so no new contents can take their address while it is open.
+fn diagonal_lines_document(app: &DesignApp, d: &Dialog) -> DiagonalLinesDocument {
+    let saved = d.fields.get("document");
+    let get = |k: &str| saved.and_then(|s| s.get(k)).and_then(Value::as_u64);
+    let (Some(uid), Some(epoch), Some(contents)) = (get("uid"), get("epoch"), d.contents.as_ref()) else {
+        return DiagonalLinesDocument::Gone;
+    };
+    let Some(i) = app.session.documents().iter().position(|st| st.uid == uid && st.identity_epoch == epoch) else {
+        return DiagonalLinesDocument::Gone;
+    };
+    if app.session.active_index() != Some(i) {
+        DiagonalLinesDocument::Inactive
+    } else if !std::sync::Arc::ptr_eq(&app.session.documents()[i].doc, contents) {
+        DiagonalLinesDocument::Changed
+    } else {
+        DiagonalLinesDocument::Ready
+    }
+}
+
+/// Apply the Diagonal Lines fields that differ from the cells' values, as one `table.setCell`
+/// on the cells the dialog opened for, in the document it opened in.
+fn confirm_diagonal_lines(app: &mut DesignApp, d: &Dialog) -> Result<Value, String> {
+    match diagonal_lines_document(app, d) {
+        DiagonalLinesDocument::Ready => {}
+        DiagonalLinesDocument::Inactive => return Err("Diagonal Lines: the document the dialog opened in is not the active document".into()),
+        DiagonalLinesDocument::Changed => return Err("Diagonal Lines: the document changed while the dialog was open".into()),
+        DiagonalLinesDocument::Gone => return Err("Diagonal Lines: the document the dialog opened in was closed or reverted".into()),
+    }
+    let Some(Value::Object(cells)) = d.fields.get("cells") else {
+        return Err("Diagonal Lines: the dialog has no target cells".into());
+    };
+    let seed = d.fields.get("seed").cloned().unwrap_or(Value::Null);
+    let mut diagonal = Map::new();
+    for k in DIAGONAL_KEYS {
+        if let Some(v) = d.fields.get(k).filter(|v| !v.is_null() && !same_cell_value(seed.get(k), k, v)) {
+            diagonal.insert(k.into(), v.clone());
+        }
+    }
+    if diagonal.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut params = cells.clone();
+    params.insert("diagonal".into(), Value::Object(diagonal));
+    app.run("table.setCell", Value::Object(params))
+}
+
+/// Delete absolute pages `pages` as the Pages panel and Layout › Pages › Delete Page do: when
+/// they hold objects, InDesign's warning asks first, unless it was told not to.
+pub fn delete_pages(app: &mut DesignApp, pages: Vec<usize>) -> Result<Value, String> {
+    let has_items = app.session.active().is_some_and(|st| pages.iter().any(|&abs| st.doc.page_has_items(abs)));
+    if has_items && !app.ui.skip_delete_pages_warning {
+        app.ui.dialog = Some(Dialog::new("deletePages", json!({"pages": pages})));
+        return Ok(Value::Null);
+    }
+    app.run("layout.pages.delete", json!({"pages": pages}))
+}
+
 /// Close the open dialog without applying it (Cancel, Esc, the control channel): a previewing
-/// dialog puts the document back as it was.
+/// dialog puts the document back as it was, and Preferences puts back the interface language it
+/// opened with, since choosing one previews it at once.
 pub fn cancel(app: &mut DesignApp) {
-    if app.ui.dialog.take().is_some_and(|d| d.fields.contains_key(PREVIEWED)) {
-        app.session.cancel_interaction();
+    if app.ui.dialog.as_ref().is_some_and(|d| d.id == "findChange") {
+        app.session.reset_find_scope();
+    }
+    let d = app.ui.dialog.take();
+    if d.as_ref().is_some_and(|d| d.id == crate::shortcuts_dialog::DIALOG_ID) {
+        let _ = crate::shortcuts_dialog::close(app, false);
+    }
+    crate::new_document::end_preview(app);
+    if d.as_ref().is_some_and(|d| d.fields.contains_key(PREVIEWED)) {
+        // Text Frame Options names the document its preview is in.
+        match d.as_ref().and_then(|d| d.fields.get(PREVIEW_DOC)).and_then(Value::as_u64) {
+            Some(uid) => app.session.cancel_interaction_of(uid),
+            None => app.session.cancel_interaction(),
+        }
     }
     app.cancel_pdf_import();
+    if d.as_ref().is_some_and(|d| d.id == "idmlLoss")
+        && let Err(e) = crate::menus::answer_idml_loss(app, crate::menus::LossyAnswer::Cancel)
+    {
+        app.status(e);
+    }
+    if let Some(d) = d
+        && d.id == "preferences"
+    {
+        if let Some(lang) = d.fields.get("openedLanguage").and_then(Value::as_str)
+            && lang != app.ui.language
+        {
+            let _ = app.run("app.language", json!({"lang": lang}));
+        }
+        // The Color Theme shown while choosing goes back too.
+        if let Some(b) = d.fields.get("openedBrightness").and_then(Value::as_str)
+            && b != app.ui.brightness.id()
+        {
+            let _ = app.run("window.brightness", json!({"brightness": b}));
+        }
+    }
+}
+
+fn find_change_params(d: &Dialog) -> Value {
+    let mut p = json!({
+        "find": d.s("find"), "change": d.s("change"), "grep": d.b("grep"),
+        "caseSensitive": d.b("caseSensitive"), "wholeWord": d.b("wholeWord"), "scope": d.s("scope"),
+    });
+    if let Some(story) = d.fields.get("story") {
+        p["story"] = story.clone();
+    }
+    // Find Format: only text with it is found (with nothing in Find what, all text with it).
+    if let Some(f) = d.fields.get(FIND_FORMAT).and_then(Value::as_object).filter(|f| !f.is_empty()) {
+        p["findFormat"] = Value::Object(f.clone());
+    }
+    // Change Format: find.change applies it to the changed text (the other commands ignore it).
+    if let Some(f) = d.fields.get(CHANGE_FORMAT) {
+        for key in ["charStyle", "paraStyle"] {
+            if let Some(v) = f.get(key).filter(|v| v.is_string()) {
+                p[key] = v.clone();
+            }
+        }
+        if let Some(chars) = f.get("chars").filter(|c| c.as_object().is_some_and(|o| !o.is_empty())) {
+            p["attrs"] = chars.clone();
+        }
+    }
+    p
+}
+
+/// Find/Change's Find Format and Change Format ({charStyle?, paraStyle?, chars?}), as their
+/// settings set them; absent when there is none.
+const FIND_FORMAT: &str = "findFormat";
+const CHANGE_FORMAT: &str = "changeFormat";
+/// The fields of Find or Change Format Settings while it is open (`for`: find|change, its
+/// section, `charStyle`, `paraStyle` and `c.<attr>`), until OK makes them the format.
+const FORMAT_EDIT: &str = "formatEdit";
+
+/// Whether the dialog has a Find (`FIND_FORMAT`) or Change Format.
+fn format_set(d: &Dialog, key: &str) -> bool {
+    d.fields.get(key).and_then(Value::as_object).is_some_and(|f| !f.is_empty())
+}
+
+/// The sections of Find and Change Format Settings: Style Options, then those of Character Style
+/// Options.
+const FORMAT_SECTIONS: &[(&str, &str)] = &[
+    ("style", "Style Options"),
+    ("chars", "Basic Character Formats"),
+    ("advanced", "Advanced Character Formats"),
+    ("color", "Character Color"),
+    ("openType", "OpenType Features"),
+    ("underline", "Underline Options"),
+    ("strikethrough", "Strikethrough Options"),
+];
+
+/// What a Find or Change Format box shows: "Character Style: eggs + …".
+fn format_summary(lang: &str, format: Option<&Value>) -> String {
+    let Some(f) = format else { return String::new() };
+    let mut parts = Vec::new();
+    for (key, label) in [("charStyle", "Character Style:"), ("paraStyle", "Paragraph Style:")] {
+        if let Some(name) = f.get(key).and_then(Value::as_str) {
+            parts.push(format!("{} {}", crate::i18n::tr(lang, label), crate::i18n::style_name(lang, name)));
+        }
+    }
+    parts.extend(
+        f.get("chars").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| format!("{}: {}", setting_label(lang, k), setting_text(v))),
+    );
+    parts.join(" + ")
 }
 
 /// Apply the open dialog.
 pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
     let Some(d) = app.ui.dialog.take() else { return Err("no dialog open".into()) };
+    if d.id == crate::shortcuts_dialog::DIALOG_ID {
+        return crate::shortcuts_dialog::close(app, true).map(|()| Value::Null);
+    }
+    if matches!(d.id.as_str(), "paragraphStyleOptions" | "characterStyleOptions") && d.fields.contains_key(PREVIEWED) {
+        // Restore the original before the ordinary command commits one undoable edit.
+        app.session.cancel_interaction();
+    }
     if d.id != "pdfImport" || !d.b("async") {
         app.cancel_pdf_import();
     }
+    confirm_part1(app, d)
+}
+
+/// One slice of the dialogs' Apply; later slices take the ids this one doesn't.
+fn confirm_part1(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
     match d.id.as_str() {
-        "newDocument" => {
-            let margins = json!({"top": d.m("marginTop").unwrap_or(36.0), "bottom": d.m("marginBottom").unwrap_or(36.0), "inside": d.m("marginInside").unwrap_or(36.0), "outside": d.m("marginOutside").unwrap_or(36.0)});
-            app.run(
-                "file.new",
-                json!({"width": d.m("width"), "height": d.m("height"), "pages": d.n("pages").unwrap_or(1.0) as u64, "facingPages": d.b("facingPages"),
-                    "columns": d.n("columns").unwrap_or(1.0) as u64, "gutter": d.m("gutter").unwrap_or(12.0), "margins": margins, "bleed": d.m("bleed").unwrap_or(0.0),
-                    "primaryTextFrame": d.b("primaryTextFrame")}),
-            )
+        "colorTheme" => {
+            let result = app.run("swatch.addColorTheme", json!({"name": d.s("name"), "colors": d.fields.get("colors")}));
+            if let Err(error) = &result {
+                let mut d = d;
+                d.fields.insert("status".into(), json!(error));
+                app.ui.dialog = Some(d);
+            }
+            result
         }
+        "createGuides" | "marginsAndColumns" => {
+            // The preview goes; the change is made once, as one undo step.
+            if d.fields.contains_key(PREVIEWED) {
+                app.session.cancel_interaction();
+            }
+            let cmd = if d.id == "createGuides" { "layout.createGuides" } else { "layout.marginsAndColumns" };
+            let r = layout_dialog_params(&d).and_then(|p| app.run(cmd, p));
+            if let Err(e) = &r {
+                // A value that does not parse, or a refused one, keeps the dialog open to be fixed.
+                let mut d = d.clone();
+                d.fields.remove(PREVIEWED);
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "newDocument" => crate::new_document::create(app, d),
         "frameSize" => {
             let x = d.fields.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let y = d.fields.get("y").and_then(Value::as_f64).unwrap_or(0.0);
             let w = d.m("width").unwrap_or(72.0);
-            let h = d.m("height").unwrap_or(72.0);
+            // In the units the dialog showed, not ones changed while it was open.
+            let h = d.m_in("height", d.vertical_unit.unwrap_or(d.unit)).unwrap_or(72.0);
             app.run(
                 "frame.create",
                 json!({"spread": d.fields.get("spread").cloned().unwrap_or(json!(0)), "shape": d.s("shape"), "content": d.s("content"), "rect": [x, y, x + w, y + h]}),
             )
         }
-        "ruby" => app.run("type.ruby", json!({"text": d.s("text")})),
+        "ruby" => app.run("type.ruby", style_cjk::ruby_params(&d)),
+        "goToRow" => {
+            // The story and table belong to the document the dialog was opened for: that document
+            // becomes active first, and when it has closed, nothing is selected.
+            let uid = d.fields.get("uid").and_then(Value::as_u64);
+            if uid.is_some() && uid != app.session.active().map(|doc| doc.uid) {
+                let Some(i) = app.session.documents().iter().position(|doc| Some(doc.uid) == uid) else { return Ok(Value::Null) };
+                app.run("file.activate", json!({"index": i}))?;
+            }
+            // Anything but a whole number goes as typed, and the command's message names the fault.
+            let typed = d.s("row").trim().to_string();
+            let row = typed.parse::<u64>().map_or_else(|_| json!(typed), |n| json!(n));
+            let p = json!({"story": d.fields.get("story"), "table": d.fields.get("table"), "section": d.s("section"), "row": row});
+            let r = app.run("table.goToRow", p);
+            match &r {
+                Ok(v) => {
+                    // The view scrolls the row to its middle, at the same zoom, on the row's page or another.
+                    let spread = serde_json::from_value::<designcraft_doc::SpreadRef>(v["spread"].clone()).ok();
+                    let bounds = v["rowBounds"].as_array().and_then(|a| {
+                        let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                        (n.len() == 4).then(|| designcraft_geom::Rect::new(n[0], n[1], n[2], n[3]))
+                    });
+                    if let (Some(spread), Some(b)) = (spread, bounds) {
+                        crate::canvas::go_to_spread_rect(app, spread, b);
+                    }
+                }
+                Err(e) => {
+                    let mut d = d.clone();
+                    d.fields.insert("status".into(), json!(e));
+                    app.ui.dialog = Some(d);
+                }
+            }
+            r
+        }
+        "insertPages" => {
+            let n = app.session.active().map_or(1, |st| st.doc.page_count());
+            // The page the menu shows: a page past the end is the last.
+            let page = (d.n("page").unwrap_or(0.0).max(0.0) as usize).min(n.saturating_sub(1));
+            let mut p = json!({"count": d.n("count").unwrap_or(1.0).clamp(1.0, 9999.0) as u64});
+            match d.s("insert").as_str() {
+                "before" => p["before"] = json!(page),
+                "start" => p["before"] = json!(0),
+                "end" => p["after"] = json!(n.saturating_sub(1)),
+                _ => p["after"] = json!(page),
+            }
+            // A parent's id, or [None].
+            p["parent"] = d.s("parent").parse::<u64>().map_or(Value::Null, |id| json!(id));
+            app.run("layout.pages.insert", p)
+        }
         "goToPage" => {
             // A page name ("iv", "A-3"), a number, or "+n" for an absolute position.
             let typed = match d.fields.get("page") {
@@ -1790,11 +2008,71 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
                 None => Err(format!("no page \"{typed}\"")),
             }
         }
-        "insertTable" => app.run(
-            "table.insert",
-            json!({"rows": d.n("bodyRows").unwrap_or(4.0).max(1.0) as u64, "cols": d.n("columns").unwrap_or(4.0).max(1.0) as u64,
-                "headerRows": d.n("headerRows").unwrap_or(0.0).max(0.0) as u64, "footerRows": d.n("footerRows").unwrap_or(0.0).max(0.0) as u64}),
-        ),
+        "convertTextToTable" | "convertTableToText" => {
+            let r = if d.id == "convertTextToTable" {
+                let same = same_separators(&d);
+                let style = table_style_value(&d);
+                app.run(
+                    "table.convertFromText",
+                    json!({"columnSeparator": d.s("columnSeparator"), "rowSeparator": d.s("rowSeparator"),
+                        "columns": if same { whole_number(d.fields.get("columns")) } else { Value::Null }, "tableStyle": style}),
+                )
+            } else {
+                app.run("table.convertToText", json!({"columnSeparator": d.s("columnSeparator"), "rowSeparator": d.s("rowSeparator")}))
+            };
+            // On an error (an emptied separator field) the dialog stays open to be corrected.
+            if let Err(e) = &r {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "insertTable" => {
+            // The table and its style in one step; a style that is gone leaves the document alone,
+            // and the dialog stays open to be corrected.
+            let style = table_style_value(&d);
+            let r = app.run(
+                "table.insert",
+                json!({"rows": d.n("bodyRows").unwrap_or(4.0).max(1.0) as u64, "cols": d.n("columns").unwrap_or(4.0).max(1.0) as u64,
+                    "headerRows": d.n("headerRows").unwrap_or(0.0).max(0.0) as u64, "footerRows": d.n("footerRows").unwrap_or(0.0).max(0.0) as u64,
+                    "tableStyle": style}),
+            );
+            if let Err(e) = &r {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "numberingSection" => {
+            // On an error the dialog stays open to be corrected.
+            let r = crate::section_options::confirm(app, &d);
+            if let Err(e) = &r {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "cellOptions" => {
+            // On an error the dialog stays open to be corrected.
+            let r = confirm_cell_options(app, &d);
+            if let Err(e) = &r {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "diagonalLines" => {
+            // On an error the dialog stays open to be corrected, unless the document it opened
+            // in was closed, reverted or edited.
+            let r = confirm_diagonal_lines(app, &d);
+            if let Err(e) = &r {
+                app.status(e.clone());
+                if matches!(diagonal_lines_document(app, &d), DiagonalLinesDocument::Ready | DiagonalLinesDocument::Inactive) {
+                    app.ui.dialog = Some(d);
+                }
+            }
+            r
+        }
         "textFrameOptions" => {
             // On an error the dialog stays open to be corrected.
             let mut d = d;
@@ -1806,61 +2084,90 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             r
         }
         "documentSetup" => {
-            let edges = |k: &str| json!(["Top", "Bottom", "Inside", "Outside"].map(|e| d.m(&format!("{k}{e}")).unwrap_or(0.0)));
-            app.run(
-                "layout.documentSetup",
-                json!({"intent": d.s("intent"), "pages": d.n("pages").unwrap_or(1.0).max(1.0) as u64, "startPage": d.n("startPage").unwrap_or(1.0).max(1.0) as u64,
-                    "facingPages": d.b("facingPages"), "binding": d.s("binding"), "width": d.m("width"), "height": d.m("height"), "bleed": edges("bleed"), "slug": edges("slug"), "adjustLayout": d.b("adjustLayout")}),
-            )
+            // On an error the dialog stays open to be corrected.
+            let r = confirm_document_setup(app, &d);
+            if let Err(e) = &r {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "fileInfo" => {
+            let r = confirm_file_info(app, &d);
+            if let Err(e) = &r {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
         }
         "paragraphStyleOptions" => {
+            let mut d = d;
+            let r = confirm_paragraph_style_options(app, &mut d);
+            if let Err(e) = &r {
+                // Keep the dialog open with the reason, on the section it concerns.
+                if e.contains("bad GREP") {
+                    d.fields.insert("section".into(), json!("grep"));
+                }
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        _ => confirm_part2(app, d),
+    }
+}
+
+/// One slice of the dialogs' Apply; later slices take the ids this one doesn't.
+fn confirm_part2(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
+    match d.id.as_str() {
+        "deleteParagraphStyle" => {
             let name = d.s("name");
-            let mut para = serde_json::Map::new();
-            let mut chars = serde_json::Map::new();
-            for (k, v) in &d.fields {
-                if let Some(a) = k.strip_prefix("p.") {
-                    // `p.ruleAbove.weight`: one field of a rule (the command keeps the others).
-                    match a.split_once('.') {
-                        Some((attr, field)) => {
-                            if let Value::Object(m) = para.entry(attr).or_insert_with(|| json!({})) {
-                                m.insert(field.into(), v.clone());
-                            }
-                        }
-                        None => {
-                            para.insert(a.into(), v.clone());
-                        }
-                    }
-                } else if let Some(a) = k.strip_prefix("c.") {
-                    chars.insert(a.into(), v.clone());
-                }
+            let replace = d.s("replaceWith");
+            app.run(
+                "style.paragraph.delete",
+                json!({"name": name, "replaceWith": if replace.is_empty() { json!(designcraft_doc::BASIC_PARAGRAPH) } else { json!(replace) }}),
+            )
+        }
+        "paragraphLocal" => {
+            let attrs: Map<String, Value> = d.fields.iter().filter_map(|(k, v)| k.strip_prefix("p.").map(|a| (a.to_string(), v.clone()))).collect();
+            if attrs.is_empty() {
+                return Ok(Value::Null);
             }
-            let based = d.s("basedOn");
-            let rename = d.s("rename");
-            let (r, style) = if d.b("new") {
-                let mut params = json!({"name": if rename.trim().is_empty() { "Paragraph Style 1" } else { rename.trim() }, "para": para, "chars": chars});
-                if !based.is_empty() && based != designcraft_doc::NO_PARA_STYLE {
-                    params["basedOn"] = json!(based);
-                }
-                let r = app.run("style.paragraph.create", params)?;
-                let style = r["name"].as_str().unwrap_or_default().to_string();
-                (r, style)
-            } else {
-                let mut params = json!({"name": name, "para": para, "chars": chars});
-                if !based.is_empty() {
-                    params["basedOn"] = if based == designcraft_doc::NO_PARA_STYLE { Value::Null } else { json!(based) };
-                }
-                if !rename.is_empty() && rename != name {
-                    params["rename"] = json!(rename);
-                }
-                let style = if !rename.is_empty() && rename != name { rename } else { name };
-                (app.run("style.paragraph.edit", params)?, style)
-            };
-            if d.fields.contains_key("x.tag") {
-                let tag = d.s("x.tag");
-                let tag = if tag == "[Automatic]" { String::new() } else { tag };
-                app.run("style.exportTag", json!({"style": style, "tag": tag, "class": d.s("x.class")}))?;
+            app.run("type.para", json!({"attrs": attrs}))
+        }
+        "hyphenation" => {
+            // The preview goes; the edits are made once, as one undo step.
+            if d.fields.contains_key(PREVIEWED) {
+                app.session.cancel_interaction();
             }
-            Ok(r)
+            let attrs = hyphenation_edits(&d);
+            if attrs.is_empty() {
+                return Ok(Value::Null);
+            }
+            app.run("type.para", json!({"attrs": attrs})).inspect_err(|e| {
+                // The dialog stays open, with the reason, to be corrected.
+                app.status(e.clone());
+                let mut d = d;
+                d.fields.remove(PREVIEWED);
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            })
+        }
+        "justification" => {
+            let current = d.fields.get("current").cloned().unwrap_or_default();
+            if let Err(e) = check_justification(&d, "", &current) {
+                // The dialog stays open to be corrected.
+                app.status(e.clone());
+                let mut d = d;
+                d.fields.insert("justifyError".into(), json!(e));
+                app.ui.dialog = Some(d);
+                return Err(e);
+            }
+            let attrs: Map<String, Value> = JUSTIFY_ATTRS.iter().filter_map(|k| d.fields.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+            if attrs.is_empty() {
+                return Ok(Value::Null);
+            }
+            app.run("type.para", json!({"attrs": attrs}))
         }
         "paragraphRules" => {
             let attrs = rule_edits(&d, "");
@@ -1886,7 +2193,13 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
                 if let Some(b) = based.filter(|b| b != designcraft_doc::NO_CHAR_STYLE) {
                     params["basedOn"] = json!(b);
                 }
-                app.run("style.character.create", params)
+                // Apply Style to Selection.
+                app.run("style.character.create", params).and_then(|r| {
+                    if d.b("apply") && app.session.active().is_some_and(|st| st.selection.text.is_some()) {
+                        app.run("style.character.apply", json!({"name": r["name"]}))?;
+                    }
+                    Ok(r)
+                })
             } else {
                 let mut params = json!({"name": name, "chars": chars});
                 if let Some(b) = based {
@@ -1906,13 +2219,60 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             }
             r
         }
+        "deleteCharacterStyle" => {
+            let name = d.s("name");
+            let replace = d.s("replaceWith");
+            app.run(
+                "style.character.delete",
+                json!({"name": name, "replaceWith": if replace.is_empty() { json!(designcraft_doc::NO_CHAR_STYLE) } else { json!(replace) }}),
+            )
+        }
+        "swatchOptions" | "colorGroupOptions" | "layerSettings" => {
+            let r = match d.id.as_str() {
+                "swatchOptions" => options::confirm_swatch_options(app, &d),
+                "colorGroupOptions" => options::confirm_color_group_options(app, &d),
+                _ => options::confirm_layer_options(app, &d),
+            };
+            if let Err(e) = &r {
+                // Keep the dialog open with the reason (a taken or empty name).
+                let mut d = d.clone();
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        _ => confirm_part3(app, d),
+    }
+}
+
+/// One slice of the dialogs' Apply; later slices take the ids this one doesn't.
+fn confirm_part3(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
+    match d.id.as_str() {
+        // Nothing edited: OK leaves the fill or stroke as it was (its swatch and tint).
+        "colorPicker" if !d.b("edited") => Ok(Value::Null),
         "colorPicker" => {
-            let hex = d.s("hex");
-            app.run("object.color", json!({"color": hex, "target": d.s("target"), "text": d.b("text")}))
+            let color = if d.s("model") == "cmyk" {
+                let [c, m, y, k] = nums::<4>(&d, "cmyk").ok_or("no colour")?.map(|v| v / 100.0);
+                json!({"model": "cmyk", "c": c, "m": m, "y": y, "k": k})
+            } else {
+                let [r, g, b] = nums::<3>(&d, "rgb").ok_or("no colour")?.map(|v| v / 255.0);
+                json!({"model": "rgb", "r": r, "g": g, "b": b})
+            };
+            app.run("object.color", json!({"color": color, "target": d.s("target"), "text": d.b("text")}))
         }
         "layerOptions" => {
-            let hidden: Vec<Value> = d.fields.get("layers").and_then(Value::as_array).map(|a| a.iter().filter(|l| l["visible"] == false).map(|l| l["name"].clone()).collect()).unwrap_or_default();
-            app.run("object.layerOptions", json!({"hidden": hidden}))
+            let hidden: Vec<Value> = d
+                .fields
+                .get("layers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter(|l| l["visible"] == false).map(|l| l["name"].clone()).collect())
+                .unwrap_or_default();
+            // A dialog opened without the menu's fields has no `useDefaults` at all: confirming it
+            // with no layer unticked resets file defaults, as it did before all-on existed, rather
+            // than making every layer explicitly visible. Only an explicit `false` means all-on.
+            let use_defaults = d.fields.get("useDefaults").and_then(Value::as_bool).unwrap_or(hidden.is_empty());
+            let hidden = if use_defaults { Vec::new() } else { hidden };
+            app.run("object.layerOptions", json!({"hidden": hidden, "useDefaults": use_defaults}))
         }
         "colorSettings" => {
             let r = app.run("color.settings", json!({"rgb": d.s("rgb"), "cmyk": d.s("cmyk"), "intent": d.s("intent"), "bpc": d.b("bpc")}))?;
@@ -1920,26 +2280,112 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             app.canvas.shown = None;
             Ok(r)
         }
+        "contactSheet" => {
+            let result = (|| {
+                // A bare number means the ruler unit, as typed or as a JSON number (`Dialog::m`
+                // takes the latter as points).
+                let measure = |k: &str| parse_measure(&d.s(k), d.unit).ok();
+                let params = json!({
+                    "columns": d.s("columns").trim().parse::<u64>().map_err(|_| "Columns must be a whole number")?,
+                    "rows": d.s("rows").trim().parse::<u64>().map_err(|_| "Rows must be a whole number")?,
+                    "gutter": measure("gutter").ok_or("Enter a valid gutter")?,
+                    "margin": measure("margin").ok_or("Enter a valid margin")?,
+                });
+                app.run("place.contactSheet", params)
+            })();
+            // A mistake keeps the dialog, with what was typed and why it can't be placed.
+            if let Err(error) = &result {
+                let mut d = d;
+                d.fields.insert("status".into(), json!(error));
+                app.ui.dialog = Some(d);
+            }
+            result
+        }
         "pdfImport" => {
             let crop = d.s("crop");
+            // One page number, 1 or more; a blank field is page 1. A range or list ("4-5", "2,5"), a
+            // fraction or a negative is refused rather than placing some other page.
+            let raw = if d.fields.get("page").is_none_or(Value::is_null) { String::new() } else { d.s("page") };
+            let page = match raw.trim() {
+                "" => 1,
+                t => match t.parse::<u64>() {
+                    Ok(n) if n >= 1 => n,
+                    _ => {
+                        let e = "Enter a single page number; one page is placed at a time".to_string();
+                        let mut d = d;
+                        d.fields.insert("status".into(), json!(e));
+                        app.ui.dialog = Some(d);
+                        return Err(e);
+                    }
+                },
+            };
             if d.b("async") {
-                return app.confirm_pdf_import(d.n("page").unwrap_or(1.0).max(1.0) as u64, if crop.is_empty() { "crop".into() } else { crop });
+                return app.confirm_pdf_import(page, if crop.is_empty() { "crop".into() } else { crop }, d.b("append"));
             }
             if let Some(target) = d.fields.get("target").and_then(Value::as_u64) {
-                app.activate_import_target(&crate::ImportRequest { purpose: "place".into(), target: Some(target) })?;
+                app.activate_import_target(&crate::ImportRequest { purpose: "place".into(), target: Some(target), wanted: Vec::new() })?;
             }
-            app.open_file("file.place", json!({"path": d.s("path"), "pdfPage": d.n("page").unwrap_or(1.0).max(1.0) as u64, "pdfCrop": if crop.is_empty() { "crop".to_string() } else { crop }}))
+            let placed = app.place_file(
+                json!({"path": d.s("path"), "pdfPage": page, "pdfCrop": if crop.is_empty() { "crop".to_string() } else { crop }, "append": d.b("append")}),
+            )?;
+            // The files chosen after this PDF, which waited for its options.
+            let rest: Vec<String> = d
+                .fields
+                .get(PDF_IMPORT_REST)
+                .and_then(Value::as_array)
+                .map(|paths| paths.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            app.place_paths(rest)?;
+            Ok(placed)
         }
         "print" => {
-            let pages = if d.s("range") == "all" { Value::Null } else { json!(d.s("pages")) };
+            let pages = if d.s("range") == "range" { json!(d.s("pages")) } else { Value::Null };
             let printer = d.s("printer");
-            let r = app.run(
-                "file.print",
-                json!({"printer": if printer.is_empty() { Value::Null } else { json!(printer) }, "copies": d.n("copies").unwrap_or(1.0).max(1.0) as u64,
-                    "pages": pages, "spreads": d.b("spreads"), "marks": d.b("marks"), "bleed": d.b("bleed")}),
-            )?;
-            app.status(format!("Sent {} page(s) to {}", r["pages"], r["printer"].as_str().unwrap_or("the default printer")));
+            let mut params = json!({"printer": if printer.is_empty() { Value::Null } else { json!(printer) }, "copies": d.n("copies").unwrap_or(1.0).max(1.0) as u64,
+                "pages": pages, "spreads": d.b("spreads"), "marks": d.b("marks"), "bleed": d.b("bleed")});
+            if d.s("range") == "layouts" {
+                let chosen = d.fields.get("layouts").cloned().unwrap_or_else(|| json!([]));
+                if chosen.as_array().is_some_and(Vec::is_empty) {
+                    // Keep the dialog open, saying why.
+                    let e = crate::i18n::tr(&app.ui.language, "Choose at least one layout.").to_string();
+                    let mut d = d.clone();
+                    d.fields.insert("status".into(), json!(e));
+                    app.ui.dialog = Some(d);
+                    return Err(e);
+                }
+                params["layouts"] = chosen;
+                params["separateJobs"] = json!(d.b("separateJobs"));
+            }
+            let r = match app.run("file.print", params) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Keep the dialog (and the layouts chosen) open, saying why.
+                    let mut d = d;
+                    d.fields.insert("status".into(), json!(e));
+                    app.ui.dialog = Some(d);
+                    return Err(e);
+                }
+            };
+            let printer = r["printer"].as_str().unwrap_or_else(|| crate::i18n::tr(&app.ui.language, "the default printer"));
+            app.status(
+                crate::i18n::tr(&app.ui.language, "Sent {count} page(s) to {printer}")
+                    .replace("{count}", &r["pages"].to_string())
+                    .replace("{printer}", printer),
+            );
             Ok(r)
+        }
+        "epubExport" => {
+            let split = epub_export_split(&d);
+            let stored = app.session.active().map(|st| st.doc.settings.epub_split.clone());
+            if stored.as_ref() != Some(&split) {
+                let v = serde_json::to_value(&split).map_err(|e| e.to_string())?;
+                app.run("document.epubSplit", json!({"split": v}))?;
+            }
+            // A cover image file named in the dialog; empty, the first page is the cover.
+            let cover = d.s("coverImage");
+            let cover = cover.trim();
+            let params = if cover.is_empty() { json!({}) } else { json!({"coverImage": cover}) };
+            crate::menus::export_epub(app, &params)
         }
         "pdfExport" => {
             // Remember the last-used options; `pages` and `title` are per-job and not persisted.
@@ -1947,6 +2393,7 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             app.ui.pdf_export.standard = d.s("standard");
             app.ui.pdf_export.compress_images = d.b("compressImages");
             app.ui.pdf_export.flatten = d.s("flatten");
+            app.ui.pdf_export.flatten_chosen = true;
             app.ui.pdf_export.spreads = d.b("spreads");
             app.ui.pdf_export.bleed = d.b("bleed");
             app.ui.pdf_export.marks_crop = d.b("marksCrop");
@@ -1956,54 +2403,83 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             app.ui.pdf_export.marks_offset = d.s("marksOffset");
             app.ui.pdf_export.tagged = d.b("tagged");
 
-            let mut params = json!({
-                "standard": d.s("standard"),
-                "compressImages": d.b("compressImages"),
-                "spreads": d.b("spreads"),
-                "bleed": d.b("bleed"),
-                "tagged": d.b("tagged"),
-                "marks": {
-                    "crop": d.b("marksCrop"),
-                    "bleed": d.b("marksBleed"),
-                    "pageInfo": d.b("marksPageInfo"),
-                    "weight": d.pt("marksWeight").unwrap_or(0.25),
-                    "offset": d.pt("marksOffset").unwrap_or(6.0),
-                },
-            });
-            let flatten = d.s("flatten");
-            if !flatten.is_empty() {
-                params["flatten"] = json!(flatten);
-            }
+            let mut params = pdf_export_params(&d);
             let pages = d.s("pages");
             if !pages.trim().is_empty() && pages != "all" {
                 params["pages"] = json!(pages);
             }
             let title = d.s("title");
+            // Without a title the document's name names the file, and the PDF's title comes from
+            // File Info.
+            let doc_name = app.session.active().map(|st| st.doc.title.clone()).unwrap_or_default();
             if !title.is_empty() {
                 params["title"] = json!(title);
             }
-            let name = if title.is_empty() { "Export.pdf".to_string() } else { format!("{title}.pdf") };
-            match app.services.pick_save.as_mut().and_then(|f| f(&name)) {
-                Some(path) => {
-                    params["path"] = json!(path);
-                    crate::menus::export_pdf(app, &params)
-                }
-                // The user cancelled the save dialog: export nothing.
-                None => Ok(Value::Null),
-            }
+            let stem = if title.is_empty() { doc_name } else { title };
+            let name = if stem.is_empty() { "Export.pdf".to_string() } else { format!("{stem}.pdf") };
+            app.ask_save(&name, Bound::Document, move |app, path| crate::menus::export_pdf(app, &with_path(&params, "path", path)))
         }
+        _ => confirm_part4(app, d),
+    }
+}
+
+/// Color Settings › Load Profile…: load the chosen profile and list it in the dialog if it is
+/// still open.
+fn load_color_profile(app: &mut DesignApp, path: String) -> Result<Value, String> {
+    if let Err(e) = app.session.execute("color.loadProfile", &json!({"path": path})) {
+        app.status_error("Color Settings", e);
+        return Ok(Value::Null);
+    }
+    // Replayed in load order at start-up, so the latest load of a path comes last.
+    app.ui.color_profiles.retain(|p| p != &path);
+    app.ui.color_profiles.push(path);
+    let f = app.session.execute("color.settings", &json!({})).unwrap_or_default();
+    if let Some(d) = app.ui.dialog.as_mut().filter(|d| d.id == "colorSettings") {
+        d.fields.insert("profiles".into(), f["profiles"].clone());
+    }
+    Ok(Value::Null)
+}
+
+/// One slice of the dialogs' Apply; later slices take the ids this one doesn't.
+fn confirm_part4(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
+    match d.id.as_str() {
         "preferences" => {
-            app.run(
-                "prefs.set",
-                json!({"scaleStrokes": d.b("scaleStrokes"), "dimensionsIncludeStroke": d.b("dimensionsIncludeStroke"), "transformationsAreTotals": d.b("transformationsAreTotals"), "absolutePageNumbers": d.b("absolutePageNumbers"), "highlightHj": d.b("highlightHj"), "highlightKeeps": d.b("highlightKeeps"), "highlightCustomTracking": d.b("highlightCustomTracking"), "highlightSubstitutedFonts": d.b("highlightSubstitutedFonts"), "richBlackOutput": d.b("richBlackOutput"), "typographersQuotes": d.b("typographersQuotes"), "showFontNamesInEnglish": d.b("showFontNamesInEnglish"), "smartTextReflow": d.b("smartTextReflow"),
+            let mut prefs = json!({"scaleStrokes": d.b("scaleStrokes"), "dimensionsIncludeStroke": d.b("dimensionsIncludeStroke"), "transformationsAreTotals": d.b("transformationsAreTotals"), "absolutePageNumbers": d.b("absolutePageNumbers"), "highlightHj": d.b("highlightHj"), "highlightKeeps": d.b("highlightKeeps"), "highlightCustomTracking": d.b("highlightCustomTracking"), "highlightSubstitutedFonts": d.b("highlightSubstitutedFonts"), "richBlackOutput": d.b("richBlackOutput"), "typographersQuotes": d.b("typographersQuotes"), "showFontNamesInEnglish": d.b("showFontNamesInEnglish"), "smartTextReflow": d.b("smartTextReflow"),
                     "autocorrect": d.b("autocorrect"), "showAddedText": d.b("showAddedText"), "showNoteAnchors": d.b("showNoteAnchors"),
-                    "recoveryMinutes": d.n("recoveryMinutes").unwrap_or(0.5),
+                    "recoveryMinutes": d.n("recoveryMinutes").unwrap_or(0.5), "linkTextFiles": d.b("linkTextFiles"),
+                    "recentFilesMax": d.n("recentFilesMax").unwrap_or(20.0).clamp(0.0, f64::from(designcraft_engine::MAX_RECENT_FILES)) as u32,
                     "autocorrectList": d.s("autocorrectText").lines().filter_map(|l| {
                         let (a, b) = l.split_once('→').or_else(|| l.split_once("->"))?;
                         let (a, b) = (a.trim().to_lowercase(), b.trim().to_string());
                         (!a.is_empty() && !b.is_empty()).then(|| json!([a, b]))
-                    }).collect::<Vec<_>>()}),
-            )?;
+                    }).collect::<Vec<_>>()});
+            if d.b("cjkFeatures") != d.b("cjkFeatures.initial") {
+                prefs["cjkFeatures"] = json!(d.b("cjkFeatures"));
+            }
+            if d.b("rtlFeatures") != d.b("rtlFeatures.initial") {
+                prefs["rtlFeatures"] = json!(d.b("rtlFeatures"));
+            }
+            // Save documents as (File Handling): only a format the dialog shows.
+            if let Some(format) = Some(d.s("saveFormat")).filter(|f| f == "designcraft" || f == "idml") {
+                prefs["saveFormat"] = json!(format);
+            }
+            // No document open: the Units & Increments new documents start with, saved with the
+            // rest in one `prefs.set` (which checks everything before it changes anything). A value
+            // that doesn't read, or that it refuses, keeps the dialog open to be fixed, with no
+            // preference changed.
+            let saved = default_units_of(&d).and_then(|du| {
+                if let Some(du) = du {
+                    prefs["defaultUnits"] = du;
+                }
+                app.run("prefs.set", prefs)
+            });
+            if let Err(e) = saved {
+                let mut d = d.clone();
+                d.fields.insert("status".into(), json!(e));
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+                return Err(e);
+            }
             app.ui.dynamic_spelling = d.b("dynamicSpelling");
             if d.fields.contains_key("userWords") {
                 let words: Vec<String> = d.s("userWords").lines().map(str::to_string).collect();
@@ -2022,8 +2498,18 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             };
             app.run(view, json!({}))?;
             app.run("window.richBlack", json!({"on": d.b("richBlack")}))?;
+            // Interface: the theme (already showing, unless set without a click) and the Tools panel.
+            if let Some(b) = d.fields.get("brightness").and_then(Value::as_str).filter(|b| *b != app.ui.brightness.id()) {
+                app.run("window.brightness", json!({"brightness": b}))?;
+            }
+            if d.fields.contains_key("toolsColumns") {
+                app.run("window.toolsDoubleColumn", json!({"on": d.s("toolsColumns") == "double"}))?;
+            }
             if let Some(v) = d.n("uiScale") {
                 app.run("window.uiScale", json!({"scale": v / 100.0}))?;
+            }
+            if let Some(on) = d.fields.get("autoCollapseIconicPanels").and_then(Value::as_bool) {
+                app.ui.dock_auto_collapse = on;
             }
             if d.fields.contains_key("snap.alignEdges") {
                 let mut snap = json!({
@@ -2037,10 +2523,19 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
                 }
                 app.run("view.snapPreferences", snap)?;
             }
-            if !d.fields.contains_key("horizontalUnits") {
+            if d.b("defaults") {
+                // The default units went with the preferences above.
                 return Ok(Value::Null);
             }
-            let mut doc = json!({"horizontalUnits": d.fields["horizontalUnits"], "verticalUnits": d.fields["verticalUnits"]});
+            let Some(horizontal) = d.fields.get("horizontalUnits") else { return Ok(Value::Null) };
+            let mut doc = json!({"horizontalUnits": horizontal});
+            // Fields can come from `ui.dialog.open`; rulers it doesn't name keep their units.
+            if let Some(vertical) = d.fields.get("verticalUnits") {
+                doc["verticalUnits"] = vertical.clone();
+            }
+            if let Some(o) = d.fields.get("rulerOrigin").filter(|o| o.is_string()) {
+                doc["rulerOrigin"] = o.clone();
+            }
             let mut bg = json!({"relativeTo": d.s("bg.relativeTo"), "color": d.fields.get("bg.color").cloned().unwrap_or(json!([140, 205, 230]))});
             if let Some(v) = d.m("bg.start") {
                 bg["start"] = json!(v.max(0.0));
@@ -2073,6 +2568,9 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             if let Some(v) = d.fields.get("keyboardIncrement").and_then(Value::as_str).and_then(|s| parse_measure(s, Unit::Points).ok()) {
                 doc["keyboardIncrement"] = json!(v.max(0.001));
             }
+            if let Some(v) = d.n("kerningIncrement").filter(|v| v.is_finite()) {
+                doc["kerningIncrement"] = json!(v.clamp(1.0, 1000.0));
+            }
             let mut adv = json!({});
             for k in ["superscriptSize", "superscriptPosition", "subscriptSize", "subscriptPosition"] {
                 if let Some(v) = d.n(&format!("adv.{k}")) {
@@ -2084,34 +2582,96 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             doc["glyphFallback"] = json!(d.b("glyphFallback"));
             app.run("document.preferences", doc)
         }
-        "newWorkspace" => app.run("window.newWorkspace", json!({"name": d.s("name")})),
+        _ => confirm_part5(app, d),
+    }
+}
+
+/// One slice of the dialogs' Apply; later slices take the ids this one doesn't.
+fn confirm_part5(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
+    match d.id.as_str() {
+        "newWorkspace" => app.run(
+            "window.newWorkspace",
+            json!({"name": d.s("name"), "panelLocations": d.b("panelLocations"), "menuCustomization": d.b("menuCustomization")}),
+        ),
+        "deletePages" => {
+            if d.b("dontShowAgain") {
+                app.ui.skip_delete_pages_warning = true;
+            }
+            app.run("layout.pages.delete", json!({"pages": d.fields.get("pages").cloned().unwrap_or_else(|| json!([]))}))
+        }
+        "parentOptions" => {
+            let base = d.s("basedOn");
+            let base = base.parse::<u64>().map_or(Value::Null, |id| json!(id));
+            let parent = d.fields.get("parent").cloned().unwrap_or(Value::Null);
+            let r = app.run("layout.parents.options", json!({"parent": parent, "prefix": d.s("prefix"), "name": d.s("name"), "basedOn": base}));
+            if let Err(e) = &r {
+                // A refused prefix or name: the dialog stays, with what was typed, saying why.
+                let mut d = d;
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "pagesPanelOptions" => {
+            use crate::panels::pages::{IconSize, PanelResize};
+            let o = &mut app.ui.pages_panel;
+            o.page_size = IconSize::from_key(&d.s("pageSize")).unwrap_or(o.page_size);
+            o.page_thumbnails = d.b("pageThumbnails");
+            o.parent_size = IconSize::from_key(&d.s("parentSize")).unwrap_or(o.parent_size);
+            o.parent_thumbnails = d.b("parentThumbnails");
+            o.parents_vertical = d.b("parentsVertical");
+            o.pages_on_top = d.s("layout") == "pagesOnTop";
+            o.resize = PanelResize::from_key(&d.s("resize")).unwrap_or(o.resize);
+            Ok(Value::Null)
+        }
+        "updateLink" => crate::panels::properties::run_update_links(app, d.fields.get("target").cloned().unwrap_or_else(|| json!({}))),
+        "idmlLoss" => {
+            let answer = if d.b("asDesigncraft") { crate::menus::LossyAnswer::SaveAsDesigncraft } else { crate::menus::LossyAnswer::SaveAnyway };
+            if matches!(answer, crate::menus::LossyAnswer::SaveAnyway)
+                && d.b("dontAskAgain")
+                && let Some(uid) = d.fields.get("uid").and_then(Value::as_u64)
+            {
+                app.idml_loss_accepted.insert(uid);
+            }
+            crate::menus::answer_idml_loss(app, answer)
+        }
         "closeDocument" => {
             // The document may have moved in the tab row (or gone) while the dialog was open.
             let uid = d.fields.get("uid").and_then(Value::as_u64);
             if d.b("quitting") {
                 return app.confirm_quit_document(uid.ok_or("Missing document in quit confirmation")?, d.b("discard"));
             }
-            let index = |app: &DesignApp| app.session.documents().iter().position(|doc| Some(doc.uid) == uid);
+            let index = move |app: &DesignApp| app.session.documents().iter().position(|doc| Some(doc.uid) == uid);
             let Some(i) = index(app) else { return Ok(Value::Null) };
-            if !d.b("discard") {
-                app.run("file.activate", json!({"index": i}))?;
-                app.run("app.save", json!({}))?;
-                // Still unsaved: the save was cancelled (no file chosen). Keep the document open.
-                if app.session.documents().get(i).is_none_or(|doc| doc.is_dirty()) {
-                    return Ok(Value::Null);
-                }
+            let discard = d.b("discard");
+            // Closes the document once it is saved (or at once, for Don't Save). Still unsaved, the
+            // save failed: the document stays open.
+            let close = move |app: &mut DesignApp| match index(app) {
+                Some(i) if discard || app.session.documents().get(i).is_some_and(|doc| !doc.is_dirty()) => app.run("file.close", json!({"index": i})),
+                _ => Ok(Value::Null),
+            };
+            if discard {
+                return close(app);
             }
-            match index(app) {
-                Some(i) => app.run("file.close", json!({"index": i})),
-                None => Ok(Value::Null),
-            }
+            app.run("file.activate", json!({"index": i}))?;
+            crate::menus::save_then(app, close)
+        }
+        "loadStyles" => {
+            let checked = |key: &str| -> Vec<&str> {
+                let rows = d.fields.get(key).and_then(Value::as_array).into_iter().flatten();
+                rows.filter(|row| row["on"] != false).filter_map(|row| row["name"].as_str()).collect()
+            };
+            app.run(
+                "style.load",
+                json!({"path": d.s("path"), "paragraph": checked("paragraph"), "character": checked("character"), "conflicts": d.s("conflicts")}),
+            )
         }
         "importOptions" => app.open_file(
             "file.place",
             json!({"path": d.s("path"), "removeStyles": d.b("removeStyles"), "styleConflicts": d.s("styleConflicts"), "styleMap": d.fields.get("map").cloned().unwrap_or(json!({}))}),
         ),
         "fittingOptions" => {
-            let m = |k: &str| d.fields.get(k).and_then(Value::as_str).and_then(|s| parse_measure(s, Unit::Points).ok()).unwrap_or(0.0);
+            let m = |k: &str| d.m(k).unwrap_or(0.0);
             app.run(
                 "object.fittingOptions",
                 json!({"autoFit": d.b("autoFit"), "fitting": d.s("fitting"), "align": d.n("align").unwrap_or(4.0) as u64,
@@ -2132,21 +2692,42 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
         }
         "polygonSettings" => app.run("tool.polygonSettings", json!({"sides": d.n("sides").unwrap_or(6.0) as u64, "starInset": d.n("starInset").unwrap_or(0.0)})),
         "findFont" => {
-            let (f, st) = (d.s("family"), d.s("style"));
-            if f.is_empty() || d.s("toFamily").is_empty() {
-                return Ok(Value::Null);
+            let result = app.run("font.replace", json!({"family": d.s("family"), "style": d.s("style"), "toFamily": d.s("toFamily"), "toStyle": d.s("toStyle")}));
+            let mut d = d;
+            match &result {
+                Ok(_) => {
+                    d.fields.remove("_fonts");
+                    d.fields.remove("family");
+                    d.fields.remove("style");
+                    d.fields.remove("error");
+                }
+                Err(error) => { d.fields.insert("error".into(), json!(error)); }
             }
-            app.run("font.replace", json!({"family": f, "style": st, "toFamily": d.s("toFamily"), "toStyle": d.s("toStyle")}))
+            app.ui.dialog = Some(d);
+            result
         }
+        _ => confirm_part6(app, d),
+    }
+}
+
+/// One slice of the dialogs' Apply; later slices take the ids this one doesn't.
+fn confirm_part6(app: &mut DesignApp, d: Dialog) -> Result<Value, String> {
+    match d.id.as_str() {
         "insertXref" => {
             let format = d.s("format");
             let target = d.s("target");
+            // The destination has to be the kind Link To shows: a target kept from the other kind (the user switched Link To
+            // after picking, or the list it was picked from is empty) is no destination.
+            let anchors = d.s("linkTo") == "anchor";
             let params = match target.split_once(':') {
-                Some(("a", id)) => json!({"anchor": id.parse::<u64>().unwrap_or(0), "format": format}),
-                Some((sid, pi)) => json!({"story": sid.parse::<u64>().unwrap_or(0), "para": pi.parse::<u64>().unwrap_or(0), "format": format}),
-                None => {
+                Some(("a", id)) if anchors => json!({"anchor": id.parse::<u64>().unwrap_or(0), "format": format}),
+                Some((sid, pi)) if sid != "a" && !anchors => {
+                    json!({"story": sid.parse::<u64>().unwrap_or(0), "para": pi.parse::<u64>().unwrap_or(0), "format": format})
+                }
+                _ => {
                     let mut d = d.clone();
-                    d.fields.insert("status".into(), json!("Choose a destination paragraph or text anchor."));
+                    let wanted = if anchors { "Choose a text anchor." } else { "Choose a destination paragraph." };
+                    d.fields.insert("status".into(), json!(wanted));
                     app.ui.dialog = Some(d);
                     return Err("no destination chosen".into());
                 }
@@ -2175,8 +2756,56 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             app.run("footnote.options", p)
         }
         "alert" => Ok(Value::Null),
-        "findChange" if d.b("objectMode") => Ok(Value::Null),
-        "findChange" => app.run("find.change", json!({"find": d.s("find"), "change": d.s("change"), "grep": d.b("grep"), "caseSensitive": d.b("caseSensitive"), "wholeWord": d.b("wholeWord"), "scope": d.s("scope")})),
+        crate::effects_dialog::ID => crate::effects_dialog::confirm(app, &d),
+        crate::export_batch_dialog::ID => crate::export_batch_dialog::confirm(app, &d),
+        crate::package_dialog::ID | crate::package_dialog::INSTRUCTIONS => {
+            let r = if d.id == crate::package_dialog::ID {
+                crate::package_dialog::confirm(app, &d)
+            } else {
+                crate::package_dialog::confirm_instructions(app, &d)
+            };
+            // Packaging failed: the dialog stays open with its options and instructions, and the
+            // status line says why.
+            if let Err(e) = &r
+                && app.ui.dialog.is_none()
+            {
+                app.status(e.clone());
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        crate::object_style_dialog::ID => {
+            let r = crate::object_style_dialog::confirm(app, &d);
+            if let Err(e) = &r {
+                // Keep the dialog and its edits open with the reason (an empty or taken name).
+                let mut d = d.clone();
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
+        "findChange" => {
+            let result = if d.b("objectMode") { Ok(Value::Null) } else { app.run("find.change", find_change_params(&d)) };
+            // Confirmation consumes retained bounds before closing, even on an error.
+            app.session.reset_find_scope();
+            result
+        }
+        CORNER_OPTIONS => {
+            // The preview goes; the corners change once, as one undo step.
+            if d.fields.contains_key(PREVIEWED) {
+                app.session.cancel_interaction();
+            }
+            let mut d = d;
+            seed_corner_options(app, &mut d);
+            link_corners(&mut d);
+            let r = corner_options_params(&d).and_then(|p| app.run("object.cornerOptions", p));
+            if let Err(e) = &r {
+                d.fields.remove(PREVIEWED);
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
         STEP_AND_REPEAT => {
             // The preview goes; the copies are made once, as one undo step.
             if d.fields.contains_key(PREVIEWED) {
@@ -2191,12 +2820,28 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
             }
             r
         }
+        TOC => {
+            let r = app.run("toc.generate", toc_params(app, &d));
+            if let Err(e) = &r {
+                let mut d = d.clone();
+                d.fields.insert("status".into(), json!(e));
+                app.ui.dialog = Some(d);
+            }
+            r
+        }
         id if id.starts_with("cmd:") => {
             let cid = &id[4..];
             let doc = designcraft_engine::find_command(cid).map_or("", |c| c.params);
+            // The document's layout names: a `layout` that is one of them is that layout's name, whatever it parses as
+            // (a layout named "0" is not layout 0). The form picks the layout from these names.
+            let layout_names: Vec<String> =
+                app.session.active().map(|st| st.doc.layouts().iter().map(|l| l.name.clone()).collect()).unwrap_or_default();
             let mut p = Map::new();
             for f in command_fields(doc) {
                 match d.fields.get(&f.key) {
+                    Some(Value::String(v)) if f.key == "layout" && layout_names.iter().any(|name| name == v) => {
+                        p.insert(f.key, json!(v));
+                    }
                     Some(Value::String(v)) if !v.trim().is_empty() => {
                         let v = v.trim();
                         // Numbers, booleans, arrays and objects as JSON; anything else is a string.
@@ -2211,6 +2856,9 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
                     }
                 }
             }
+            if cid == "layout.alternate.options" {
+                drop_unchanged_size(&d, &mut p);
+            }
             let r = app.run(cid, Value::Object(p));
             if let Err(e) = &r {
                 // Keep the dialog open with the error.
@@ -2224,514 +2872,316 @@ pub fn confirm(app: &mut DesignApp) -> Result<Value, String> {
     }
 }
 
-/// Paragraph Style Options: sections in a left list (like InDesign), fields on the right.
-/// Edited values are stored as `p.<attr>` / `c.<attr>` fields and applied on OK.
-/// Is `p` a pattern the GREP styles can use? (Checked as the user types.)
-fn regex_ok(p: &str) -> Result<(), ()> {
+/// Why `p` is not a pattern the GREP styles can use, if it isn't. (Checked as the user types.)
+fn grep_error(p: &str) -> Option<String> {
     if p.is_empty() {
-        return Ok(());
+        return None;
     }
-    regex::Regex::new(p).map(|_| ()).map_err(|_| ())
+    designcraft_compose::grep::Grep::new(p, Default::default()).err().map(|e| e.to_string())
 }
 
-fn paragraph_style_options(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let name = d.s("name");
-    let new = d.b("new");
-    let Some(doc) = app.session.active().map(|s| s.doc.clone()) else { return };
-    let style = match doc.styles.para(&name) {
-        _ if new => designcraft_doc::ParagraphStyle {
-            name: String::new(),
-            based_on: None,
-            next_style: None,
-            para: Default::default(),
-            chars: Default::default(),
-            shortcut: String::new(),
-        },
-        Some(s) => s.clone(),
-        None => {
-            ui.label(format!("No style named {name}"));
-            return;
-        }
+/// What paragraph style `style` resolves to when based on `based` (the Based On chosen in its
+/// dialog, which may not be its own yet): `based`'s chain with the style's own settings over it.
+fn style_over(
+    styles: &designcraft_doc::Styles,
+    based: &str,
+    style: &designcraft_doc::ParagraphStyle,
+) -> (designcraft_doc::ParaProps, designcraft_doc::CharProps) {
+    styles.resolve_para(&designcraft_doc::ParaFormat {
+        style: based.into(),
+        para: style.para.clone(),
+        chars: style.chars.clone(),
+        ..Default::default()
+    })
+}
+
+/// The Justification spacing check of Paragraph Style Options, against what the section showed:
+/// the style's own values, or a new style's Based On.
+fn check_paragraph_style_justification(app: &DesignApp, d: &Dialog) -> Result<(), String> {
+    // After Reset To Base the style starts from its Based On (the one chosen here, if any).
+    let base_of = |st: &designcraft_engine::DocState| {
+        let chosen = d.s("basedOn");
+        if chosen.is_empty() { st.doc.styles.para(&d.s("name")).and_then(|s| s.based_on.clone()).unwrap_or_default() } else { chosen }
     };
-    if new && !d.fields.contains_key("rename") {
-        d.fields.insert("rename".into(), json!(next_style_name(&doc.styles, true)));
-    }
-    let names: Vec<String> = doc.styles.paragraph.iter().map(|p| p.name.clone()).filter(|n| new || *n != name).collect();
-    // A new style shows what it would inherit from its Based On.
-    let (pp, cp) = doc.styles.resolve_para_style(if new { d.fields.get("basedOn").and_then(Value::as_str).unwrap_or("") } else { &name });
-    let units = doc.settings.horizontal_units;
-    let pv = serde_json::to_value(&pp).unwrap_or_default();
-    let cv = serde_json::to_value(&cp).unwrap_or_default();
-    let cur = |d: &Dialog, k: &str, base: &Value| d.fields.get(k).cloned().unwrap_or_else(|| base.clone());
-    ui.set_min_width(560.0);
-    ui.horizontal_top(|ui| {
-        // A fixed height: the separator would otherwise stretch the dialog to the window.
-        ui.set_min_height(380.0);
-        ui.set_max_height(380.0);
-        section_list(
-            &app.ui.language,
-            ui,
-            d,
-            &[
-                ("general", "General"),
-                ("chars", "Basic Character Formats"),
-                ("indents", "Indents and Spacing"),
-                ("rules", "Paragraph Rules"),
-                ("hyph", "Hyphenation"),
-                ("justify", "Justification"),
-                ("nested", "Drop Caps and Nested Styles"),
-                ("grep", "GREP Style"),
-                ("color", "Character Color"),
-                ("export", "Export Tagging"),
-            ],
-        );
-        ui.separator();
-        let cnames: Vec<String> = app.session.active().map(|s| s.doc.styles.character.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
-        ui.vertical(|ui| match d.s("section").as_str() {
-            "export" => {
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "EPUB and HTML")).font(semibold(12.0)));
-                let et = app.session.active().and_then(|s| s.doc.styles.export_tag(&name, false).cloned()).unwrap_or_default();
-                if !d.fields.contains_key("x.tag") {
-                    d.fields.insert("x.tag".into(), json!(if et.tag.is_empty() { "[Automatic]" } else { et.tag.as_str() }));
-                    d.fields.insert("x.class".into(), json!(et.class));
+    let base = app
+        .session
+        .active()
+        .map(|st| {
+            let pp = if d.b("new") {
+                st.doc.styles.resolve_para_style(&d.s("basedOn")).0
+            } else if d.b("resetToBase") {
+                st.doc.styles.resolve_para_style(&base_of(st)).0
+            } else {
+                // The style's own settings over the Based On chosen in the dialog.
+                match st.doc.styles.para(&d.s("name")) {
+                    Some(style) => style_over(&st.doc.styles, &base_of(st), style).0,
+                    None => st.doc.styles.resolve_para_style(&d.s("name")).0,
                 }
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Tag:"));
-                    let cur = d.s("x.tag");
-                    egui::ComboBox::from_id_salt("export_tag")
-                        .selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, &cur)))
-                        .show_ui(ui, |ui| {
-                            for t in ["[Automatic]", "p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "li", "figcaption", "aside", "div"]
-                            {
-                                if ui.selectable_label(cur == t, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, t))).clicked() {
-                                    d.fields.insert("x.tag".into(), json!(t));
-                                }
-                            }
-                        });
-                });
-                ui.horizontal(|ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Class:"));
-                    text_field(ui, d, "x.class", 160.0);
-                });
-            }
-            "nested" => {
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Drop Caps")).font(semibold(12.0)));
-                egui::Grid::new("psdc").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    for (label, key, max) in [
-                        ("Lines:", "dropCapLines", designcraft_compose::MAX_DROP_CAP_LINES),
-                        ("Characters:", "dropCapChars", designcraft_compose::MAX_DROP_CAP_CHARS),
-                    ] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                        let v = cur(d, &format!("p.{key}"), &pv[key]).as_f64();
-                        if let Some(n) = crate::widgets::number(ui, &format!("ps{key}"), v, "", 60.0, 0) {
-                            d.fields.insert(format!("p.{key}"), json!((n.max(0.0) as u64).min(max as u64)));
-                        }
-                        ui.end_row();
-                    }
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Character Style:"));
-                    let style = cur(d, "p.dropCapStyle", &pv["dropCapStyle"]).as_str().unwrap_or("").to_string();
-                    let style = if style.is_empty() { designcraft_doc::NO_CHAR_STYLE.to_string() } else { style };
-                    egui::ComboBox::from_id_salt("ps_dropcap_style")
-                        .selected_text(crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, &style)))
-                        .width(160.0)
-                        .show_ui(ui, |ui| {
-                            for c in &cnames {
-                                if ui.selectable_label(*c == style, crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, c))).clicked() {
-                                    d.fields.insert("p.dropCapStyle".into(), json!(c));
-                                }
-                            }
-                        });
-                    ui.end_row();
-                });
-                for (label, key) in [("Align Left Edge", "dropCapAlignLeft"), ("Scale for Descenders", "dropCapScaleDescenders")] {
-                    let mut on = cur(d, &format!("p.{key}"), &pv[key]).as_bool().unwrap_or(false);
-                    if ui.checkbox(&mut on, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, label))).changed() {
-                        d.fields.insert(format!("p.{key}"), json!(on));
-                    }
-                }
-                ui.add_space(8.0);
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Nested Styles")).font(semibold(12.0)));
-                let mut list: Vec<Value> = cur(d, "p.nestedStyles", &pv["nestedStyles"]).as_array().cloned().unwrap_or_default();
-                let mut changed = false;
-                let mut remove = None;
-                for (i, ns) in list.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let style = ns["style"].as_str().unwrap_or("[None]").to_string();
-                        egui::ComboBox::from_id_salt(("ns_style", i))
-                            .selected_text(crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, &style)))
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                for c in &cnames {
-                                    if ui
-                                        .selectable_label(*c == style, crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, c)))
-                                        .clicked()
-                                    {
-                                        ns["style"] = json!(c);
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        let through = ns["through"].as_bool().unwrap_or(true);
-                        egui::ComboBox::from_id_salt(("ns_thr", i))
-                            .selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, if through { "through" } else { "up to" })))
-                            .width(70.0)
-                            .show_ui(ui, |ui| {
-                                for (v, l) in [(true, "through"), (false, "up to")] {
-                                    if ui.selectable_label(v == through, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, l))).clicked() {
-                                        ns["through"] = json!(v);
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        let mut n = ns["count"].as_u64().unwrap_or(1) as u32;
-                        let mut count_value = |ui: &mut egui::Ui, ns: &mut Value, changed: &mut bool| {
-                            if ui.add(egui::DragValue::new(&mut n).range(1..=999)).changed() {
-                                ns["count"] = json!(n);
-                                *changed = true;
-                            }
-                        };
-                        if app.ui.language != "uk" {
-                            count_value(ui, ns, &mut changed);
-                        }
-                        let kind = ns["until"]["kind"].as_str().unwrap_or("words").to_string();
-                        egui::ComboBox::from_id_salt(("ns_until", i))
-                            .selected_text(crate::rtl::widget(
-                                ui,
-                                if app.ui.language == "uk" {
-                                    format!("{}:", crate::i18n::tr("uk", &kind))
-                                } else {
-                                    crate::i18n::tr(&app.ui.language, &kind).to_owned()
-                                },
-                            ))
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for k in [
-                                    "sentences",
-                                    "words",
-                                    "characters",
-                                    "letters",
-                                    "digits",
-                                    "tab",
-                                    "forcedLineBreak",
-                                    "emSpace",
-                                    "enSpace",
-                                    "dropcap",
-                                    "chars",
-                                ] {
-                                    if ui.selectable_label(k == kind, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, k))).clicked() {
-                                        ns["until"] = if k == "chars" { json!({"kind": "chars", "chars": ":"}) } else { json!({"kind": k}) };
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        if app.ui.language == "uk" {
-                            count_value(ui, ns, &mut changed);
-                        }
-                        if kind == "chars" {
-                            let mut c = ns["until"]["chars"].as_str().unwrap_or("").to_string();
-                            if ui.add(egui::TextEdit::singleline(&mut c).desired_width(40.0)).changed() {
-                                ns["until"]["chars"] = json!(c);
-                                changed = true;
-                            }
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_ui(|ui| {
-                                crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Delete"));
-                            })
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    list.remove(i);
-                    changed = true;
-                }
-                if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "New Nested Style"))).clicked() {
-                    list.push(json!({"style": cnames.get(1).cloned().unwrap_or_default(), "through": true, "count": 1, "until": {"kind": "words"}}));
-                    changed = true;
-                }
-                if changed {
-                    d.fields.insert("p.nestedStyles".into(), Value::Array(list));
-                }
-                ui.add_space(8.0);
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Nested Line Styles")).font(semibold(12.0)));
-                let mut lines: Vec<Value> = cur(d, "p.nestedLineStyles", &pv["nestedLineStyles"]).as_array().cloned().unwrap_or_default();
-                let mut changed = false;
-                let mut remove = None;
-                for (i, l) in lines.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let style = l["style"].as_str().unwrap_or("").to_string();
-                        egui::ComboBox::from_id_salt(("nls_style", i))
-                            .selected_text(crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, &style)))
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for c in &cnames {
-                                    if ui
-                                        .selectable_label(*c == style, crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, c)))
-                                        .clicked()
-                                    {
-                                        l["style"] = json!(c);
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        crate::rtl::label(
-                            ui,
-                            if app.ui.language == "uk" {
-                                format!("{}:", crate::i18n::tr("uk", "lines"))
-                            } else {
-                                crate::i18n::tr(&app.ui.language, "for").to_owned()
-                            },
-                        );
-                        let mut n = l["lines"].as_u64().unwrap_or(1) as u32;
-                        if ui.add(egui::DragValue::new(&mut n).range(1..=999)).changed() {
-                            l["lines"] = json!(n);
-                            changed = true;
-                        }
-                        if app.ui.language != "uk" {
-                            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, if n == 1 { "line" } else { "lines" }));
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_ui(|ui| {
-                                crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Delete"));
-                            })
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    lines.remove(i);
-                    changed = true;
-                }
-                if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "New Line Style"))).clicked() {
-                    lines.push(json!({"style": cnames.get(1).cloned().unwrap_or_default(), "lines": 1}));
-                    changed = true;
-                }
-                if changed {
-                    d.fields.insert("p.nestedLineStyles".into(), Value::Array(lines));
-                }
-            }
-            "grep" => {
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "GREP Styles")).font(semibold(12.0)));
-                let mut list: Vec<Value> = cur(d, "p.grepStyles", &pv["grepStyles"]).as_array().cloned().unwrap_or_default();
-                let mut changed = false;
-                let mut remove = None;
-                for (i, g) in list.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Apply Style:"));
-                        let style = g["style"].as_str().unwrap_or("").to_string();
-                        egui::ComboBox::from_id_salt(("gs_style", i))
-                            .selected_text(crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, &style)))
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                for c in &cnames {
-                                    if ui
-                                        .selectable_label(*c == style, crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, c)))
-                                        .clicked()
-                                    {
-                                        g["style"] = json!(c);
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "To Text:"));
-                        let mut pat = g["pattern"].as_str().unwrap_or("").to_string();
-                        let bad = regex_ok(&pat).is_err();
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut pat)
-                                .desired_width(150.0)
-                                .text_color_opt(bad.then_some(egui::Color32::from_rgb(240, 90, 90))),
-                        );
-                        if r.changed() {
-                            g["pattern"] = json!(pat);
-                            changed = true;
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_ui(|ui| {
-                                crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Delete"));
-                            })
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    list.remove(i);
-                    changed = true;
-                }
-                if ui.button(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "New GREP Style"))).clicked() {
-                    list.push(json!({"style": cnames.get(1).cloned().unwrap_or_default(), "pattern": "\\d+"}));
-                    changed = true;
-                }
-                if changed {
-                    d.fields.insert("p.grepStyles".into(), Value::Array(list));
-                }
-            }
-            "chars" => basic_character_formats(app, ui, d, &CharFields { base: &cv, sparse: false }),
-            "indents" => {
-                egui::Grid::new("psi").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Alignment:"));
-                    let a: designcraft_doc::Align = serde_json::from_value(cur(d, "p.align", &pv["align"])).unwrap_or_default();
-                    egui::ComboBox::from_id_salt("psalign")
-                        .selected_text(crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, a.label())))
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for al in designcraft_doc::Align::ALL {
-                                if ui.selectable_label(al == a, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, al.label()))).clicked() {
-                                    d.fields.insert("p.align".into(), serde_json::to_value(al).unwrap_or_default());
-                                }
-                            }
-                        });
-                    ui.end_row();
-                    for (label, key) in [
-                        ("Left Indent:", "leftIndent"),
-                        ("First Line Indent:", "firstLineIndent"),
-                        ("Right Indent:", "rightIndent"),
-                        ("Space Before:", "spaceBefore"),
-                        ("Space After:", "spaceAfter"),
-                    ] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                        let v = cur(d, &format!("p.{key}"), &pv[key]).as_f64();
-                        if let Some(n) = crate::widgets::measure(ui, &format!("ps{key}"), v, units, 80.0) {
-                            d.fields.insert(format!("p.{key}"), json!(n));
-                        }
-                        ui.end_row();
-                    }
-                });
-            }
-            "rules" => paragraph_rules(app, ui, d, "p.", &pv),
-            "hyph" => {
-                let mut h = cur(d, "p.hyphenate", &pv["hyphenate"]).as_bool().unwrap_or(true);
-                if ui.checkbox(&mut h, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Hyphenate"))).changed() {
-                    d.fields.insert("p.hyphenate".into(), json!(h));
-                }
-                egui::Grid::new("psh").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    for (label, key) in [
-                        ("Words with at Least:", "hyphMinWord"),
-                        ("After First:", "hyphAfterFirst"),
-                        ("Before Last:", "hyphBeforeLast"),
-                        ("Hyphen Limit:", "hyphLimit"),
-                    ] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                        let v = cur(d, &format!("p.{key}"), &pv[key]).as_f64();
-                        if let Some(n) = crate::widgets::number(ui, &format!("ps{key}"), v, "", 60.0, 0) {
-                            d.fields.insert(format!("p.{key}"), json!(n.max(0.0) as u64));
-                        }
-                        ui.end_row();
-                    }
-                });
-            }
-            "justify" => {
-                egui::Grid::new("psj").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-                    ui.label("");
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Minimum"));
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Desired"));
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Maximum"));
-                    ui.end_row();
-                    for (label, base) in [("Word Spacing:", "wordSpace"), ("Letter Spacing:", "letterSpace"), ("Glyph Scaling:", "glyphScale")] {
-                        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, label));
-                        for suffix in ["Min", "Desired", "Max"] {
-                            let key = format!("{base}{suffix}");
-                            let v = cur(d, &format!("p.{key}"), &pv[key.as_str()]).as_f64().map(|x| x * 100.0);
-                            if let Some(n) = ui.scope(|ui| crate::widgets::number(ui, &format!("ps{key}"), v, "%", 60.0, 0)).inner {
-                                d.fields.insert(format!("p.{key}"), json!(n / 100.0));
-                            }
-                        }
-                        ui.end_row();
-                    }
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Composer:"));
-                    let single = cur(d, "p.composer", &pv["composer"]).as_str() == Some("singleLine");
-                    if ui.selectable_label(!single, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Paragraph Composer"))).clicked() {
-                        d.fields.insert("p.composer".into(), json!("paragraph"));
-                    }
-                    if ui.selectable_label(single, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Single-line Composer"))).clicked() {
-                        d.fields.insert("p.composer".into(), json!("singleLine"));
-                    }
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Insert Kashidas:"));
-                    let mut k = cur(d, "p.kashidas", &pv["kashidas"]).as_bool().unwrap_or(true);
-                    if ui.checkbox(&mut k, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "In justified Arabic text"))).changed() {
-                        d.fields.insert("p.kashidas".into(), json!(k));
-                    }
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Korean Line Breaks:"));
-                    let mut kb = cur(d, "p.koreanCharBreaks", &pv["koreanCharBreaks"]).as_bool().unwrap_or(false);
-                    if ui
-                        .checkbox(&mut kb, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, "Between syllables (not only at spaces)")))
-                        .changed()
-                    {
-                        d.fields.insert("p.koreanCharBreaks".into(), json!(kb));
-                    }
-                    ui.end_row();
-                });
-            }
-            "color" => character_color(&app.ui.language, ui, d, &CharFields { base: &cv, sparse: false }, &doc),
-            _ => {
-                egui::Grid::new("psg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Style Name:"));
-                    if !d.fields.contains_key("rename") {
-                        d.fields.insert("rename".into(), json!(name));
-                    }
-                    let mut rn = d.s("rename");
-                    if ui.add(egui::TextEdit::singleline(&mut rn).desired_width(220.0)).changed() {
-                        d.fields.insert("rename".into(), json!(rn));
-                    }
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Based On:"));
-                    let based = d
-                        .fields
-                        .get("basedOn")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or(style.based_on.clone())
-                        .unwrap_or_else(|| "[No Paragraph Style]".into());
-                    egui::ComboBox::from_id_salt("psbased")
-                        .selected_text(crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, &based)))
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for n in &names {
-                                if ui.selectable_label(*n == based, crate::rtl::widget(ui, crate::i18n::style_name(&app.ui.language, n))).clicked() {
-                                    d.fields.insert("basedOn".into(), json!(n));
-                                }
-                            }
-                        });
-                    ui.end_row();
-                });
-                ui.add_space(8.0);
-                crate::rtl::label(
-                    ui,
-                    egui::RichText::new(format!(
-                        "{} {} {:.1} pt · {}",
-                        cp.font_family,
-                        cp.font_style,
-                        cp.size,
-                        crate::i18n::tr(&app.ui.language, pp.align.label())
-                    ))
-                    .color(crate::theme::Tokens::get(ui.ctx()).text_dim),
-                );
-            }
-        });
-    });
+            };
+            serde_json::to_value(pp).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    check_justification(d, "p.", &base)
 }
 
-/// The section list on the left of the style options dialogs.
-fn section_list(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, sections: &[(&str, &str)]) {
-    ui.vertical(|ui| {
-        ui.set_width(170.0);
-        for (id, label) in sections {
-            if ui.selectable_label(d.s("section") == *id, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).clicked() {
-                d.fields.insert("section".into(), json!(id));
+/// The `p.*` and `c.*` dialog fields as the paragraph and character attribute maps a style
+/// command takes. `p.ruleAbove.weight` is one field of a rule (the command keeps the others).
+fn style_option_maps(d: &Dialog) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    let mut para = serde_json::Map::new();
+    let mut chars = serde_json::Map::new();
+    for (k, v) in &d.fields {
+        if let Some(a) = k.strip_prefix("p.") {
+            match a.split_once('.') {
+                Some((attr, field)) => {
+                    if let Value::Object(m) = para.entry(attr).or_insert_with(|| json!({})) {
+                        m.insert(field.into(), v.clone());
+                    }
+                }
+                None => {
+                    para.insert(a.into(), v.clone());
+                }
+            }
+        } else if let Some(a) = k.strip_prefix("c.") {
+            chars.insert(a.into(), v.clone());
+        }
+    }
+    (para, chars)
+}
+
+fn confirm_paragraph_style_options(app: &mut DesignApp, d: &mut Dialog) -> Result<Value, String> {
+    let name = d.s("name");
+    if let Err(e) = check_paragraph_style_justification(app, d) {
+        // The caller shows the reason in the dialog's status line.
+        d.fields.insert("section".into(), json!("justify"));
+        return Err(e);
+    }
+    let (para, chars) = style_option_maps(d);
+    let based = d.s("basedOn");
+    let rename = d.s("rename").trim().to_string();
+    let next = d.fields.get("nextStyle").cloned();
+    let (r, style) = if d.b("new") {
+        let mut params = json!({"name": if rename.is_empty() { "Paragraph Style 1" } else { rename.as_str() }, "para": para, "chars": chars});
+        if !based.is_empty() && based != designcraft_doc::NO_PARA_STYLE {
+            params["basedOn"] = json!(based);
+        }
+        if let Some(Value::String(n)) = &next {
+            params["nextStyle"] = json!(n);
+        }
+        let r = app.run("style.paragraph.create", params)?;
+        let style = r["name"].as_str().unwrap_or_default().to_string();
+        (r, style)
+    } else {
+        let mut params = json!({"name": name, "para": para, "chars": chars});
+        if let Some(n) = next {
+            params["nextStyle"] = n;
+        }
+        if d.b("resetToBase") {
+            params["resetToBase"] = json!(true);
+        }
+        if !based.is_empty() {
+            params["basedOn"] = if based == designcraft_doc::NO_PARA_STYLE { Value::Null } else { json!(based) };
+        }
+        let renaming = !rename.is_empty() && rename != name;
+        if renaming {
+            params["rename"] = json!(rename);
+        }
+        let r = app.run("style.paragraph.edit", params).inspect_err(|_| {
+            // A refused name is shown next to the name field.
+            if renaming {
+                d.fields.insert("section".into(), json!("general"));
+            }
+        })?;
+        (r, if renaming { rename } else { name })
+    };
+    // The style now exists under `style`: if a later step fails, the dialog stays open on it and
+    // a second OK edits it rather than creating another one.
+    let created = d.b("new");
+    d.fields.insert("new".into(), json!(false));
+    d.fields.insert("name".into(), json!(&style));
+    d.fields.insert("rename".into(), json!(&style));
+    // Apply Style to Selection.
+    if created && d.b("apply") && app.session.active().is_some_and(|st| st.selection.text.is_some()) {
+        app.run("style.paragraph.apply", json!({"name": style}))?;
+    }
+    if d.fields.contains_key("x.tag") {
+        let tag = d.s("x.tag");
+        let tag = if tag == "[Automatic]" { String::new() } else { tag };
+        app.run("style.exportTag", json!({"style": style, "tag": tag, "class": d.s("x.class"), "split": d.b("x.split")}))?;
+    }
+    Ok(r)
+}
+
+/// Copies the dialog's `c.*` (and, for a paragraph style, `p.*`) fields into the preview params.
+fn fill_style_preview_fields(params: &mut Value, d: &Dialog, paragraph: bool) {
+    for (key, value) in &d.fields {
+        if let Some(attr) = key.strip_prefix("c.") {
+            params["chars"][attr] = value.clone();
+        } else if paragraph && let Some(attr) = key.strip_prefix("p.") {
+            if let Some((attr, field)) = attr.split_once('.') {
+                if params["para"][attr].is_null() {
+                    params["para"][attr] = json!({});
+                }
+                if let Some(fields) = params["para"][attr].as_object_mut() {
+                    fields.insert(field.into(), value.clone());
+                }
+            } else {
+                params["para"][attr] = value.clone();
             }
         }
-    });
+    }
+}
+
+/// Preview the changed style attributes through the same engine commands as OK. Renaming and
+/// export tagging have no visual effect and wait for OK, so the dialog can keep looking up the
+/// original style while the preview is visible. The interaction restores its starting document
+/// before each update, including after a field is cleared or Preview is switched off.
+fn style_options_preview(app: &mut DesignApp, d: &mut Dialog) {
+    let shown = d.fields.get(PREVIEWED).cloned();
+    if !d.b("preview") || d.b("new") {
+        if shown.is_some() {
+            app.session.cancel_interaction();
+            d.fields.remove(PREVIEWED);
+            d.fields.remove("status");
+        }
+        return;
+    }
+    let paragraph = d.id == "paragraphStyleOptions";
+    // Values OK would refuse don't reach the page either: the page goes back and the status
+    // line says why.
+    if paragraph && let Err(e) = check_paragraph_style_justification(app, d) {
+        if shown.is_some() {
+            app.session.cancel_interaction();
+            d.fields.remove(PREVIEWED);
+        }
+        d.fields.insert("status".into(), json!(e));
+        return;
+    }
+    let mut params = json!({"name": d.s("name"), "chars": {}});
+    if paragraph {
+        params["para"] = json!({});
+    }
+    fill_style_preview_fields(&mut params, d, paragraph);
+    if let Some(based) = d.fields.get("basedOn") {
+        params["basedOn"] = match based.as_str() {
+            Some(designcraft_doc::NO_PARA_STYLE | designcraft_doc::NO_CHAR_STYLE) => Value::Null,
+            _ => based.clone(),
+        };
+    }
+    // Reset To Base shows on the page too.
+    if paragraph && d.b("resetToBase") {
+        params["resetToBase"] = json!(true);
+    }
+    if shown.as_ref() == Some(&params) {
+        return;
+    }
+    if shown.is_none()
+        && let Err(error) = app.session.begin_interaction("Style Options")
+    {
+        d.fields.insert("status".into(), json!(error.to_string()));
+        return;
+    }
+    let command = if paragraph { "style.paragraph.edit" } else { "style.character.edit" };
+    match app.session.preview(command, params.clone()) {
+        Ok(()) => d.fields.remove("status"),
+        Err(error) => d.fields.insert("status".into(), json!(error.to_string())),
+    };
+    d.fields.insert(PREVIEWED.into(), params);
+}
+
+/// Show what the style changes from its parent, including edits waiting for OK. Fully captured
+/// styles contain every default, so comparing resolved values keeps the summary readable.
+fn paragraph_style_summary(lang: &str, d: &Dialog, style: &designcraft_doc::ParagraphStyle, styles: &designcraft_doc::Styles) -> String {
+    let based = d.fields.get("basedOn").and_then(Value::as_str).or(style.based_on.as_deref()).unwrap_or(designcraft_doc::NO_PARA_STYLE);
+    let (base_para, base_chars) = styles.resolve_para_style(based);
+    let (mut para, mut chars) = (base_para.clone(), base_chars.clone());
+    para.apply(&style.para);
+    chars.apply(&style.chars);
+    for (key, value) in &d.fields {
+        if let Some(key) = key.strip_prefix("c.") {
+            let mut delta = designcraft_doc::CharAttrs::default();
+            if delta.set_json(key, value).is_ok() {
+                chars.apply(&delta);
+            }
+        } else if let Some(key) = key.strip_prefix("p.") {
+            let (key, value) = key.split_once('.').map_or((key, value.clone()), |(attr, field)| (attr, json!({field:value})));
+            let mut delta = designcraft_doc::ParaAttrs::default();
+            if delta.set_json_over(key, &value, &para).is_ok() {
+                para.apply(&delta);
+            }
+        }
+    }
+    let mut char_delta = base_chars.delta(&chars);
+    if base_chars.font_family != chars.font_family {
+        char_delta.font_style = Some(chars.font_style.clone());
+    }
+    let mut parts = vec![crate::i18n::style_name(lang, based).to_string()];
+    for value in [serde_json::to_value(base_para.delta(&para)), serde_json::to_value(char_delta)] {
+        if let Ok(Value::Object(attrs)) = value {
+            for (key, value) in attrs {
+                let suffix = if matches!(
+                    key.as_str(),
+                    "size" | "spaceBefore" | "spaceAfter" | "leftIndent" | "rightIndent" | "firstLineIndent" | "lastLineIndent"
+                ) {
+                    " pt"
+                } else {
+                    ""
+                };
+                parts.push(format!("{}: {}{suffix}", setting_label(lang, &key), setting_text(&value)));
+            }
+        }
+    }
+    parts.join(" + ")
+}
+
+/// Whether the four values of `key` are linked ("Make all settings the same"): as the user left
+/// the link, else when the four are the same, as InDesign starts it.
+fn linked(d: &Dialog, key: &str, same: bool) -> bool {
+    d.fields.get(&format!("_linked.{key}")).and_then(Value::as_bool).unwrap_or(same)
+}
+
+/// Number styles as the list's Format menu shows them (`NumberStyle` values).
+const NUMBER_STYLES: [(&str, &str); 9] = [
+    ("arabic", "1, 2, 3, 4..."),
+    ("upperRoman", "I, II, III, IV..."),
+    ("lowerRoman", "i, ii, iii, iv..."),
+    ("upperLetters", "A, B, C, D..."),
+    ("lowerLetters", "a, b, c, d..."),
+    ("arabicLeadingZero", "01, 02, 03..."),
+    ("arabicThreeDigits", "001, 002, 003..."),
+    ("arabicFourDigits", "0001, 0002, 0003..."),
+    ("symbols", "*, †, ‡, §..."),
+];
+
+/// What the Bullets and Numbering section offers besides the paragraph's attributes: the
+/// document's character styles, the font families for the bullet, the fonts, and the scope those
+/// families were read in.
+pub(crate) fn list_parts(app: &DesignApp) -> (Vec<String>, Vec<String>, designcraft_fonts::ScopedFonts<'static>, u32) {
+    let styles = app.session.active().map(|s| s.doc.styles.character.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
+    let families = crate::panels::font_menu(app).into_iter().map(|f| f.family).collect();
+    (styles, families, crate::panels::fonts(app), crate::panels::font_scope(app))
+}
+
+/// Preferences with no document open: the Units & Increments new documents start with, as
+/// `prefs.set`'s `defaultUnits` (None with a document open). An increment that doesn't read is an
+/// error naming the field.
+fn default_units_of(d: &Dialog) -> Result<Option<Value>, String> {
+    if !d.b("defaults") {
+        return Ok(None);
+    }
+    let mut du = json!({});
+    for k in ["horizontalUnits", "verticalUnits", "rulerOrigin"] {
+        if let Some(v) = d.fields.get(k).filter(|v| v.is_string()) {
+            du[k] = v.clone();
+        }
+    }
+    if let Some(t) = d.fields.get("keyboardIncrement").and_then(Value::as_str) {
+        du["keyboardIncrement"] = json!(parse_measure(t, Unit::Points).map_err(|_| format!("Cursor Key: `{t}` is not a measurement"))?);
+    }
+    if let Some(v) = d.fields.get("kerningIncrement").filter(|v| !v.is_null()) {
+        let n = d.n("kerningIncrement").filter(|v| v.is_finite());
+        du["kerningIncrement"] = json!(n.ok_or_else(|| format!("Kerning/Tracking: `{}` is not a number", v.as_str().unwrap_or_default()))?);
+    }
+    Ok(Some(du))
 }
 
 /// "Paragraph Style n" / "Character Style n": the first name no style has.
@@ -2749,7 +3199,7 @@ pub fn open_style_options(app: &mut DesignApp, para: bool, name: &str) {
         return;
     }
     let id = if para { "paragraphStyleOptions" } else { "characterStyleOptions" };
-    app.ui.dialog = Some(Dialog::new(id, json!({"name": name})));
+    app.ui.dialog = Some(Dialog::new(id, json!({"name": name, "preview": app.ui.style_preview})));
 }
 
 /// New Paragraph Style… / New Character Style…: the style options for a style made on OK, named
@@ -2757,112 +3207,39 @@ pub fn open_style_options(app: &mut DesignApp, para: bool, name: &str) {
 pub fn open_new_style(app: &mut DesignApp, para: bool) {
     let Some(st) = app.session.active() else { return };
     let name = next_style_name(&st.doc.styles, para);
+    let has_text = st.selection.text.is_some();
+    let (bp, bc) = st.doc.styles.resolve_para_style(designcraft_doc::NO_PARA_STYLE);
     let id = if para { "paragraphStyleOptions" } else { "characterStyleOptions" };
-    app.ui.dialog = Some(Dialog::new(id, json!({"new": true, "rename": name})));
-}
-
-/// Character Style Options: General, then the character sections it shares with Paragraph Style
-/// Options. A character style sets only some attributes: the fields show those it and its Based
-/// On set and leave the rest blank. Edits are `c.<attr>` fields (`null` = no longer set), applied
-/// on OK; `new` makes the style instead of editing `name`.
-fn character_style_options(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let name = d.s("name");
-    let new = d.b("new");
-    let Some(doc) = app.session.active().map(|st| st.doc.clone()) else { return };
-    let styles = &doc.styles;
-    let style = match styles.char_style(&name) {
-        _ if new => designcraft_doc::CharacterStyle { name: String::new(), based_on: None, chars: Default::default(), shortcut: String::new() },
-        Some(s) if name != designcraft_doc::NO_CHAR_STYLE => s.clone(),
-        _ => {
-            crate::rtl::label(ui, format!("No style named {name}"));
-            return;
-        }
-    };
-    if !d.fields.contains_key("rename") {
-        d.fields.insert("rename".into(), json!(if new { next_style_name(styles, false) } else { name.clone() }));
-    }
-    let based = d
-        .fields
-        .get("basedOn")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(style.based_on.clone())
-        .unwrap_or_else(|| designcraft_doc::NO_CHAR_STYLE.into());
-    // The fields show the style's own attributes over those its Based On gives it.
-    let mut shown = styles.char_style_attrs(&based);
-    shown.merge(&style.chars);
-    let base = serde_json::to_value(&shown).unwrap_or_default();
-    let cf = CharFields { base: &base, sparse: true };
-    let lang = app.ui.language.clone();
-    ui.set_min_width(560.0);
-    ui.horizontal_top(|ui| {
-        // A fixed height: the separator would otherwise stretch the dialog to the window.
-        ui.set_min_height(380.0);
-        ui.set_max_height(380.0);
-        section_list(
-            &lang,
-            ui,
-            d,
-            &[
-                ("general", "General"),
-                ("chars", "Basic Character Formats"),
-                ("advanced", "Advanced Character Formats"),
-                ("color", "Character Color"),
-                ("openType", "OpenType Features"),
-                ("underline", "Underline Options"),
-                ("strikethrough", "Strikethrough Options"),
-            ],
-        );
-        ui.separator();
-        ui.vertical(|ui| match d.s("section").as_str() {
-            "chars" => basic_character_formats(app, ui, d, &cf),
-            "advanced" => advanced_character_formats(&lang, ui, d, &cf),
-            "color" => character_color(&lang, ui, d, &cf, &doc),
-            "openType" => open_type_features(&lang, ui, d, &cf),
-            "underline" => line_options(&lang, ui, d, &cf, &doc, "underline"),
-            "strikethrough" => line_options(&lang, ui, d, &cf, &doc, "strikethrough"),
-            _ => {
-                egui::Grid::new("csg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                    crate::rtl::label(ui, crate::i18n::tr(&lang, "Style Name:"));
-                    text_field(ui, d, "rename", 220.0);
-                    ui.end_row();
-                    crate::rtl::label(ui, crate::i18n::tr(&lang, "Based On:"));
-                    egui::ComboBox::from_id_salt("csbased")
-                        .selected_text(crate::rtl::widget(ui, crate::i18n::style_name(&lang, &based)))
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            // Not itself, nor a style based on it.
-                            for s in styles.character.iter().filter(|s| new || !styles.char_based_on_cycles(&name, &s.name)) {
-                                if ui.selectable_label(s.name == based, crate::rtl::widget(ui, crate::i18n::style_name(&lang, &s.name))).clicked() {
-                                    d.fields.insert("basedOn".into(), json!(s.name));
-                                }
-                            }
-                        });
-                    ui.end_row();
-                });
-                let status = d.s("status");
-                if !status.is_empty() {
-                    crate::rtl::label(ui, egui::RichText::new(status).color(crate::theme::Tokens::get(ui.ctx()).text_strong));
+    let mut fields = json!({"new": true, "rename": name});
+    // New Paragraph Style with text selected starts from it, as InDesign's: Based On [No Paragraph
+    // Style] and every setting of the text that differs, applied to the selection on OK.
+    if para
+        && has_text
+        && let Some(sel) = app.session.execute("type.selectionAttrs", &json!({})).ok().filter(|v| !v.is_null())
+    {
+        for (prefix, now, base) in
+            [("p.", &sel["para"], serde_json::to_value(bp).unwrap_or_default()), ("c.", &sel["chars"], serde_json::to_value(bc).unwrap_or_default())]
+        {
+            for (k, v) in now.as_object().into_iter().flatten() {
+                if !v.is_null() && base.get(k) != Some(v) && base.get(k).is_some() {
+                    fields[format!("{prefix}{k}")] = v.clone();
                 }
-                ui.add_space(8.0);
-                crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&lang, "Style Settings:")).font(semibold(12.0)));
-                // What OK would leave the style setting, after its Based On.
-                let mut own = serde_json::to_value(&style.chars).unwrap_or_default();
-                if let Some(o) = own.as_object_mut() {
-                    for (k, v) in d.fields.iter().filter_map(|(k, v)| Some((k.strip_prefix("c.")?, v))) {
-                        if v.is_null() {
-                            o.remove(k);
-                        } else {
-                            o.insert(k.to_string(), v.clone());
-                        }
-                    }
-                }
-                let mut parts = vec![crate::i18n::style_name(&lang, &based).to_string()];
-                parts.extend(own.as_object().into_iter().flatten().map(|(k, v)| format!("{}: {}", setting_label(&lang, k), setting_text(v))));
-                ui.add(egui::Label::new(egui::RichText::new(parts.join(" + ")).color(crate::theme::Tokens::get(ui.ctx()).text_dim)).wrap());
             }
-        });
-    });
+        }
+        fields["apply"] = json!(true);
+    }
+    // New Character Style with text selected starts from what the text has of its own over its
+    // paragraph ("[None] + Bold + color"), applied to the selection on OK, as InDesign's.
+    if !para
+        && has_text
+        && let Some(sel) = app.session.execute("type.selectionAttrs", &json!({})).ok().filter(|v| !v.is_null())
+    {
+        for (k, v) in sel["ownChars"].as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+            fields[format!("c.{k}")] = v.clone();
+        }
+        fields["apply"] = json!(true);
+    }
+    app.ui.dialog = Some(Dialog::new(id, fields));
 }
 
 /// An attribute's name as Style Settings shows it: the field's label where the name reads poorly.
@@ -2892,7 +3269,7 @@ fn setting_text(v: &Value) -> String {
 /// holds them by attribute name (resolved values for a paragraph style; for a character style the
 /// attributes it sets, the others absent). `sparse` (a character style) lets a field be blank:
 /// emptying it, or picking the blank entry, unsets the attribute.
-struct CharFields<'a> {
+pub(crate) struct CharFields<'a> {
     base: &'a Value,
     sparse: bool,
 }
@@ -2907,359 +3284,141 @@ impl CharFields<'_> {
     }
 }
 
-/// A number attribute shown multiplied by `scale` (100 for a fraction shown as a percentage).
-fn char_number(ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields, key: &str, suffix: &str, scale: f64, range: (f64, f64)) {
-    let v = cf.get(d, key).as_f64().map(|x| x * scale);
-    let field = crate::widgets::NumField::number(key, v, suffix, 2).width(80.0).range(range.0, range.1);
-    let edit = if cf.sparse { field.show_or_clear(ui) } else { field.show(ui).map(Some) };
-    if let Some(n) = edit {
-        cf.set(d, key, n.map_or(Value::Null, |n| json!(n / scale)));
-    }
-}
-
-/// An attribute chosen from `opts` (value, label); a character style also has a blank entry.
-fn char_choice(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields, key: &str, opts: &[(Value, &str)]) {
-    let cur = cf.get(d, key);
-    let shown = opts.iter().find(|o| o.0 == cur).map_or("", |o| crate::i18n::tr(lang, o.1));
-    egui::ComboBox::from_id_salt(("cs", key)).selected_text(crate::rtl::widget(ui, shown)).width(200.0).show_ui(ui, |ui| {
-        if cf.sparse && ui.selectable_label(cur.is_null(), " ").clicked() {
-            cf.set(d, key, Value::Null);
-        }
-        for (v, label) in opts {
-            if ui.selectable_label(*v == cur, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).clicked() {
-                cf.set(d, key, v.clone());
-            }
-        }
-    });
-}
-
-/// An on/off attribute; for a character style a third, mixed state leaves it unset (clicks go
-/// unset → on → off → unset).
-fn char_check(ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields, key: &str, label: &str) {
-    let cur = cf.get(d, key);
-    let mut on = cur.as_bool().unwrap_or(false);
-    let unset = cf.sparse && cur.is_null();
-    if ui.add(egui::Checkbox::new(&mut on, crate::rtl::widget(ui, label)).indeterminate(unset)).clicked() {
-        let next = match cur.as_bool() {
-            _ if !cf.sparse => json!(on),
-            None => json!(true),
-            Some(true) => json!(false),
-            Some(false) => Value::Null,
-        };
-        cf.set(d, key, next);
-    }
-}
-
-/// A swatch attribute from a menu; `text_color` names the "" entry (the text's own colour).
-fn char_swatch(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields, doc: &designcraft_doc::Document, key: &str, text_color: Option<&str>) {
-    let mut opts: Vec<(Value, &str)> = text_color.map(|l| (json!(""), l)).into_iter().collect();
-    opts.extend(doc.swatches.iter().map(|w| (json!(w.name), w.name.as_str())));
-    char_choice(lang, ui, d, cf, key, &opts);
-}
-
-/// Basic Character Formats: font, size, leading, kerning, tracking, case, position and the
-/// underline, strikethrough, ligatures and no-break switches.
-fn basic_character_formats(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields) {
-    let lang = app.ui.language.clone();
-    let lang = lang.as_str();
-    let fonts = crate::panels::fonts(app);
-    let menu = crate::panels::font_menu(app);
-    egui::Grid::new("psc").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Font Family:"));
-        let fam = cf.get(d, "fontFamily").as_str().unwrap_or("").to_string();
-        let shown = if fam.is_empty() { "—".to_string() } else { crate::panels::font_label(app, &menu, &fam) };
-        egui::ComboBox::from_id_salt("psfam")
-            .selected_text(shown)
-            .width(200.0)
-            .height(440.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
-                if cf.sparse && ui.selectable_label(fam.is_empty(), " ").clicked() {
-                    cf.set(d, "fontFamily", Value::Null);
-                }
-                if let Some(f) = crate::panels::font_menu_body(app, ui, &menu, &fam, 200.0) {
-                    cf.set(d, "fontFamily", json!(f));
-                }
-            });
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Font Style:"));
-        let sty = cf.get(d, "fontStyle").as_str().unwrap_or("").to_string();
-        if cf.sparse && fam.is_empty() {
-            // No family to list styles of: type the style ("Italic" in whatever font the text has).
-            let mut s = sty.clone();
-            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(200.0)).changed() {
-                cf.set(d, "fontStyle", if s.trim().is_empty() { Value::Null } else { json!(s) });
-            }
-        } else {
-            egui::ComboBox::from_id_salt("pssty").selected_text(&sty).width(200.0).show_ui(ui, |ui| {
-                if cf.sparse && ui.selectable_label(sty.is_empty(), " ").clicked() {
-                    cf.set(d, "fontStyle", Value::Null);
-                }
-                for s in fonts.styles(&fam) {
-                    if ui.selectable_label(s == sty, &s).clicked() {
-                        cf.set(d, "fontStyle", json!(s));
-                    }
-                }
-            });
-        }
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Size:"));
-        char_number(ui, d, cf, "size", " pt", 1.0, (0.1, 1296.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Leading:"));
-        let lv = match cf.get(d, "leading") {
-            v if v["kind"] == "points" => v["value"].as_f64(),
-            _ => None,
-        };
-        let field = crate::widgets::NumField::number("pslead", lv, " pt", 2).width(80.0).range(0.0, 5000.0);
-        let edit = if cf.sparse { field.show_or_clear(ui) } else { field.show(ui).map(Some) };
-        if let Some(n) = edit {
-            cf.set(d, "leading", n.map_or(Value::Null, |n| json!({"kind": "points", "value": n})));
-        }
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Kerning:"));
-        char_choice(
-            lang,
-            ui,
-            d,
-            cf,
-            "kerning",
-            &[(json!({"kind": "metrics"}), "Metrics"), (json!({"kind": "optical"}), "Optical"), (json!({"kind": "none"}), "0")],
-        );
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Tracking:"));
-        char_number(ui, d, cf, "tracking", "", 1.0, (-1000.0, 10000.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Case:"));
-        char_choice(
-            lang,
-            ui,
-            d,
-            cf,
-            "capitalization",
-            &[
-                (json!("normal"), "Normal"),
-                (json!("allCaps"), "All Caps"),
-                (json!("smallCaps"), "Small Caps"),
-                (json!("openTypeAllSmallCaps"), "OpenType All Small Caps"),
-            ],
-        );
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Position:"));
-        char_choice(
-            lang,
-            ui,
-            d,
-            cf,
-            "position",
-            &[
-                (json!("normal"), "Normal"),
-                (json!("superscript"), "Superscript"),
-                (json!("subscript"), "Subscript"),
-                (json!("otSuperscript"), "OpenType Superscript"),
-                (json!("otSubscript"), "OpenType Subscript"),
-                (json!("otNumerator"), "OpenType Numerator"),
-                (json!("otDenominator"), "OpenType Denominator"),
-            ],
-        );
-        ui.end_row();
-    });
-    ui.add_space(4.0);
-    egui::Grid::new("pscb").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-        char_check(ui, d, cf, "underline", crate::i18n::tr(lang, "Underline"));
-        char_check(ui, d, cf, "ligatures", crate::i18n::tr(lang, "Ligatures"));
-        ui.end_row();
-        char_check(ui, d, cf, "strikethrough", crate::i18n::tr(lang, "Strikethrough"));
-        char_check(ui, d, cf, "noBreak", crate::i18n::tr(lang, "No Break"));
-        ui.end_row();
-    });
-}
-
-/// Advanced Character Formats: scaling, baseline shift, skew and language.
-fn advanced_character_formats(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields) {
-    egui::Grid::new("csa").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Horizontal Scale:"));
-        char_number(ui, d, cf, "hScale", "%", 100.0, (1.0, 1000.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Vertical Scale:"));
-        char_number(ui, d, cf, "vScale", "%", 100.0, (1.0, 1000.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Baseline Shift:"));
-        char_number(ui, d, cf, "baselineShift", " pt", 1.0, (-5000.0, 5000.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Skew:"));
-        char_number(ui, d, cf, "skew", "°", 1.0, (-85.0, 85.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Language:"));
-        let opts: Vec<(Value, &str)> = crate::panels::properties::LANGUAGES.iter().map(|l| (json!(l), *l)).collect();
-        char_choice(lang, ui, d, cf, "language", &opts);
-        ui.end_row();
-    });
-}
-
-/// Character Color: the fill or stroke swatch, its tint and the stroke weight.
-fn character_color(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields, doc: &designcraft_doc::Document) {
-    let stroke = d.s("colorTarget") == "stroke";
-    ui.horizontal(|ui| {
-        for (target, label) in [("fill", "Fill"), ("stroke", "Stroke")] {
-            if ui.selectable_label((target == "stroke") == stroke, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).clicked() {
-                d.fields.insert("colorTarget".into(), json!(target));
-            }
-        }
-    });
-    let key = if stroke { "stroke" } else { "fill" };
-    let cur = cf.get(d, key).as_str().unwrap_or("").to_string();
-    egui::ScrollArea::vertical().id_salt(("cscolor", key)).max_height(220.0).show(ui, |ui| {
-        for sw in &doc.swatches {
-            let (c, g) = crate::widgets::swatch_colors(doc, &sw.name, 1.0);
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                crate::widgets::paint_chip(ui.painter(), r, c, g);
-                if ui.selectable_label(sw.name == cur, &sw.name).clicked() {
-                    // A character style's chosen swatch, clicked again, is no longer set.
-                    cf.set(d, key, if cf.sparse && sw.name == cur { Value::Null } else { json!(sw.name) });
-                }
-            });
-        }
-    });
-    egui::Grid::new("cscg").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Tint:"));
-        char_number(ui, d, cf, if stroke { "strokeTint" } else { "fillTint" }, "%", 100.0, (0.0, 100.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Weight:"));
-        char_number(ui, d, cf, "strokeWeight", " pt", 1.0, (0.0, 800.0));
-        ui.end_row();
-    });
-}
-
-/// OpenType Features: the feature switches, figure style and stylistic sets (one `otfFeatures`
-/// list: changing any feature sets the whole list).
-fn open_type_features(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields) {
-    use designcraft_doc::otf;
-    let mut list: Vec<String> =
-        cf.get(d, "otfFeatures").as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let mut changed = false;
-    egui::Grid::new("csot").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-        for (i, (tag, label, _)) in otf::TOGGLES.iter().enumerate() {
-            let mut on = otf::is_on(&list, tag);
-            if ui.checkbox(&mut on, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).changed() {
-                otf::set(&mut list, tag, on);
-                changed = true;
-            }
-            if i % 2 == 1 {
-                ui.end_row();
-            }
-        }
-    });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Figure Style:"));
-        let fig = otf::figures(&list);
-        let shown = otf::FIGURES.iter().find(|f| f.0 == fig).map_or("", |f| f.1);
-        egui::ComboBox::from_id_salt("csfig").selected_text(crate::rtl::widget(ui, crate::i18n::tr(lang, shown))).width(180.0).show_ui(ui, |ui| {
-            for (id, label, ..) in otf::FIGURES {
-                if ui.selectable_label(fig == *id, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).clicked() && otf::set_figures(&mut list, id)
-                {
-                    changed = true;
-                }
-            }
-        });
-    });
-    ui.add_space(4.0);
-    crate::rtl::label(ui, crate::i18n::tr(lang, "Stylistic Sets"));
-    let mask = otf::stylistic_sets(&list);
-    egui::Grid::new("csss").num_columns(10).spacing([2.0, 2.0]).show(ui, |ui| {
-        for n in 1..=20u32 {
-            let bit = 1u32 << (n - 1);
-            if ui.add_sized([28.0, 20.0], egui::Button::selectable(mask & bit != 0, format!("{n}"))).clicked() {
-                otf::set_stylistic_sets(&mut list, mask ^ bit);
-                changed = true;
-            }
-            if n % 10 == 0 {
-                ui.end_row();
-            }
-        }
-    });
-    if changed {
-        cf.set(d, "otfFeatures", json!(list));
-    }
-}
-
-/// Underline Options / Strikethrough Options (`key` is `underline` or `strikethrough`).
-fn line_options(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, cf: &CharFields, doc: &designcraft_doc::Document, key: &str) {
-    char_check(ui, d, cf, key, crate::i18n::tr(lang, if key == "underline" { "Underline On" } else { "Strikethrough On" }));
-    ui.add_space(4.0);
-    egui::Grid::new(("csline", key)).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Weight:"));
-        char_number(ui, d, cf, &format!("{key}Weight"), " pt", 1.0, (0.0, 800.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Offset:"));
-        char_number(ui, d, cf, &format!("{key}Offset"), " pt", 1.0, (-800.0, 800.0));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Color:"));
-        char_swatch(lang, ui, d, cf, doc, &format!("{key}Color"), Some("(Text Color)"));
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(lang, "Tint:"));
-        char_number(ui, d, cf, &format!("{key}Tint"), "%", 100.0, (0.0, 100.0));
-        ui.end_row();
-    });
-}
-
-fn combo(ui: &mut egui::Ui, d: &mut Dialog, key: &str, opts: &[(&str, &str)]) {
-    let cur = d.s(key);
-    let shown = opts.iter().find(|o| o.0 == cur).map_or(cur.as_str(), |o| o.1).to_string();
-    egui::ComboBox::from_id_salt(key).selected_text(crate::rtl::widget(ui, &shown)).width(170.0).show_ui(ui, |ui| {
-        for (v, label) in opts {
-            if ui.selectable_label(cur == *v, crate::rtl::widget(ui, *label)).clicked() {
-                d.fields.insert(key.into(), json!(v));
-            }
-        }
-    });
-}
-
-/// Translate enum captions without changing serialized values or user-defined names.
-fn translated_combo(lang: &str, ui: &mut egui::Ui, d: &mut Dialog, key: &str, opts: &[(&str, &str)]) {
-    let opts: Vec<_> = opts.iter().map(|(value, label)| (*value, crate::i18n::tr(lang, label))).collect();
-    combo(ui, d, key, &opts);
-}
-
-/// Style name picker (paragraph or character styles of the active document).
-fn style_combo(app: &DesignApp, ui: &mut egui::Ui, d: &mut Dialog, key: &str, character: bool) {
-    let names: Vec<String> = app
-        .session
-        .active()
-        .map(|st| {
-            if character {
-                st.doc.styles.character.iter().map(|s| s.name.clone()).collect()
-            } else {
-                st.doc.styles.paragraph.iter().map(|s| s.name.clone()).collect()
-            }
-        })
-        .unwrap_or_default();
-    let mut opts: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), crate::i18n::style_name(&app.ui.language, n))).collect();
-    if character && !names.iter().any(|n| n == designcraft_doc::NO_CHAR_STYLE) {
-        opts.insert(0, (designcraft_doc::NO_CHAR_STYLE, crate::i18n::style_name(&app.ui.language, designcraft_doc::NO_CHAR_STYLE)));
-    }
-    combo(ui, d, key, &opts);
-}
-
 const RULES: [(&str, &str); 2] = [("ruleAbove", "Rule Above"), ("ruleBelow", "Rule Below")];
 
-/// A rule as the dialog shows it: `current[which]` (the resolved rule, inherited values included)
-/// with the fields edited in the dialog (`{prefix}{which}.{field}`) on top.
-fn shown_rule(d: &Dialog, prefix: &str, which: &str, current: &Value) -> Value {
-    let mut r = match current.get(which) {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    let edited = format!("{prefix}{which}.");
-    for (k, v) in &d.fields {
-        if let Some(field) = k.strip_prefix(&edited) {
-            r.insert(field.into(), v.clone());
+/// The paragraph attributes of the Justification controls.
+pub const JUSTIFY_ATTRS: [&str; 14] = [
+    "wordSpaceMin",
+    "wordSpaceDesired",
+    "wordSpaceMax",
+    "letterSpaceMin",
+    "letterSpaceDesired",
+    "letterSpaceMax",
+    "glyphScaleMin",
+    "glyphScaleDesired",
+    "glyphScaleMax",
+    "autoLeading",
+    "singleWordJustify",
+    "composer",
+    "kashidas",
+    "koreanCharBreaks",
+];
+
+/// The spacing rows of the Justification controls: (label, attribute stem, allowed percent range).
+const JUSTIFY_ROWS: [(&str, &str, (f64, f64)); 3] = [
+    ("Word Spacing", "wordSpace", (0.0, 1000.0)),
+    ("Letter Spacing", "letterSpace", (-100.0, 500.0)),
+    ("Glyph Scaling", "glyphScale", (50.0, 200.0)),
+];
+
+/// The allowed Auto Leading, in percent of the type size.
+const AUTO_LEADING_RANGE: (f64, f64) = (0.0, 500.0);
+
+/// The Single Word Justification choices: (attribute value, label).
+const SINGLE_WORD_CHOICES: [(&str, &str); 4] =
+    [("left", "Align Left"), ("center", "Align Center"), ("right", "Align Right"), ("fullyJustified", "Full Justify")];
+
+/// Checks the edited spacing values: each within its range, and minimum ≤ desired ≤ maximum
+/// (values left mixed are not compared); an edited Auto Leading within its range, and an edited
+/// Single Word Justification one of its choices.
+fn check_justification(d: &Dialog, prefix: &str, current: &Value) -> Result<(), String> {
+    if let Some(v) = d.fields.get(&format!("{prefix}autoLeading")) {
+        let (lo, hi) = AUTO_LEADING_RANGE;
+        let pct = v.as_f64().map(|x| x * 100.0).filter(|x| x.is_finite()).ok_or("Justification: Auto Leading is not a number")?;
+        if !(lo..=hi).contains(&pct) {
+            return Err(format!("Justification: Auto Leading must be between {lo}% and {hi}%"));
         }
     }
-    Value::Object(r)
+    if let Some(v) = d.fields.get(&format!("{prefix}singleWordJustify"))
+        && !SINGLE_WORD_CHOICES.iter().any(|(k, _)| v.as_str() == Some(k))
+    {
+        return Err(format!("Justification: Single Word Justification cannot be {v}"));
+    }
+    for (label, stem, (lo, hi)) in JUSTIFY_ROWS {
+        let mut edited = false;
+        let mut known = Vec::new();
+        for suffix in ["Min", "Desired", "Max"] {
+            let key = format!("{stem}{suffix}");
+            let v = match d.fields.get(&format!("{prefix}{key}")) {
+                Some(v) => {
+                    edited = true;
+                    let pct =
+                        v.as_f64().map(|x| x * 100.0).filter(|x| x.is_finite()).ok_or_else(|| format!("Justification: {label} is not a number"))?;
+                    // The fields show whole percents; compare what was shown.
+                    if pct.round() < lo || pct.round() > hi {
+                        return Err(format!("Justification: {label} must be between {lo}% and {hi}%"));
+                    }
+                    Some(pct)
+                }
+                None => current[key.as_str()].as_f64().map(|x| x * 100.0),
+            };
+            known.extend(v);
+        }
+        if edited && known.windows(2).any(|w| w[0] > w[1] + 1e-9) {
+            return Err(format!("Justification: {label} needs Minimum ≤ Desired ≤ Maximum"));
+        }
+    }
+    Ok(())
 }
+
+/// Paragraph attributes the Hyphenation Settings dialog sets.
+pub const HYPH_ATTRS: [&str; 10] = [
+    "hyphenate",
+    "hyphMinWord",
+    "hyphAfterFirst",
+    "hyphBeforeLast",
+    "hyphLimit",
+    "hyphZone",
+    "hyphWeight",
+    "hyphCapitalized",
+    "hyphLastWord",
+    "hyphAcrossColumn",
+];
+
+/// The Hyphenation dialog's edits, as `type.para` attrs.
+fn hyphenation_edits(d: &Dialog) -> Map<String, Value> {
+    HYPH_ATTRS.iter().filter_map(|k| d.fields.get(*k).map(|v| (k.to_string(), v.clone()))).collect()
+}
+
+/// Preview on: the edits show on the page (redone when a field changes) without an undo step;
+/// off, the paragraphs go back.
+fn hyphenation_preview(app: &mut DesignApp, d: &mut Dialog) {
+    let shown = d.fields.get(PREVIEWED).cloned();
+    if !d.b("preview") {
+        if shown.is_some() {
+            app.session.cancel_interaction();
+            d.fields.remove(PREVIEWED);
+        }
+        return;
+    }
+    let params = json!({"attrs": hyphenation_edits(d)});
+    if shown.as_ref() == Some(&params) || d.fields.get(PREVIEW_FAILED) == Some(&params) {
+        return;
+    }
+    if shown.is_none()
+        && let Err(e) = app.session.begin_interaction("Hyphenation")
+    {
+        d.fields.insert("status".into(), json!(e.to_string()));
+        return;
+    }
+    match app.session.preview("type.para", params.clone()) {
+        Ok(_) => {
+            d.fields.remove("status");
+            d.fields.remove(PREVIEW_FAILED);
+            d.fields.insert(PREVIEWED.into(), params);
+        }
+        // Rejected settings: the paragraphs go back, and the reason shows until they change.
+        Err(e) => {
+            app.session.cancel_interaction();
+            d.fields.remove(PREVIEWED);
+            d.fields.insert("status".into(), json!(e.to_string()));
+            d.fields.insert(PREVIEW_FAILED.into(), params);
+        }
+    }
+}
+
+/// The hyphenation settings a preview was refused for (not tried again until they change).
+const PREVIEW_FAILED: &str = "previewFailed";
 
 /// The rule fields edited in the dialog, as `type.para` attrs: `{ruleAbove?: {…}, ruleBelow?: {…}}`.
 fn rule_edits(d: &Dialog, prefix: &str) -> Map<String, Value> {
@@ -3274,244 +3433,22 @@ fn rule_edits(d: &Dialog, prefix: &str) -> Map<String, Value> {
     out
 }
 
-/// Paragraph Rules (the dialog, and the Paragraph Style Options section): Rule Above or Rule Below,
-/// chosen at the top. `current` holds the resolved `ruleAbove` / `ruleBelow`; each edit is stored as
-/// `{prefix}{rule}.{field}`, so OK changes only the fields edited.
-fn paragraph_rules(app: &DesignApp, ui: &mut egui::Ui, d: &mut Dialog, prefix: &str, current: &Value) {
-    let lang = app.ui.language.as_str();
-    let (swatches, h_units, v_units) = app
-        .session
-        .active()
-        .map(|st| {
-            let sw: Vec<String> = st.doc.swatches.iter().filter(|w| !w.hidden).map(|w| w.name.clone()).collect();
-            (sw, st.doc.settings.horizontal_units, st.doc.settings.vertical_units)
-        })
-        .unwrap_or((Vec::new(), Unit::Points, Unit::Points));
-    let which = if d.s("rule") == "ruleBelow" { "ruleBelow" } else { "ruleAbove" };
-    let rule = shown_rule(d, prefix, which, current);
-    let key = |field: &str| format!("{prefix}{which}.{field}");
-    // A number field takes the rest of the row; keep its grid column to the field's width.
-    let sized = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui) -> Option<f64>| {
-        ui.allocate_ui_with_layout(egui::vec2(80.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| add(ui)).inner
-    };
-    ui.horizontal(|ui| {
-        let shown = RULES.iter().find(|r| r.0 == which).map_or(which, |r| r.1);
-        egui::ComboBox::from_id_salt("rule_which").selected_text(crate::rtl::widget(ui, crate::i18n::tr(lang, shown))).width(130.0).show_ui(
-            ui,
-            |ui| {
-                for (v, label) in RULES {
-                    if ui.selectable_label(v == which, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).clicked() {
-                        d.fields.insert("rule".into(), json!(v));
-                    }
-                }
-            },
-        );
-        ui.add_space(12.0);
-        let mut on = rule["on"].as_bool().unwrap_or(false);
-        if ui.checkbox(&mut on, crate::rtl::widget(ui, crate::i18n::tr(lang, "Rule On"))).changed() {
-            d.fields.insert(key("on"), json!(on));
-        }
-    });
-    ui.add_space(6.0);
-    let on = rule["on"].as_bool().unwrap_or(false);
-    ui.add_enabled_ui(on, |ui| {
-        egui::Grid::new(("rules", which)).num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-            crate::rtl::label(ui, crate::i18n::tr(lang, "Weight:"));
-            if let Some(v) = sized(ui, &mut |ui| crate::widgets::number(ui, &key("weight"), rule["weight"].as_f64(), " pt", 80.0, 2)) {
-                d.fields.insert(key("weight"), json!(v.clamp(0.0, 1000.0)));
-            }
-            crate::rtl::label(ui, crate::i18n::tr(lang, "Color:"));
-            let color = rule["color"].as_str().unwrap_or("").to_string();
-            egui::ComboBox::from_id_salt(("rule_color", which)).selected_text(&color).width(130.0).show_ui(ui, |ui| {
-                for w in &swatches {
-                    let (c, g) = app.session.active().map_or((None, None), |st| crate::widgets::swatch_colors(&st.doc, w, 1.0));
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                        crate::widgets::paint_chip(ui.painter(), r, c, g);
-                        if ui.selectable_label(*w == color, w).clicked() {
-                            d.fields.insert(key("color"), json!(w));
-                        }
-                    });
-                }
-            });
-            ui.end_row();
-            crate::rtl::label(ui, crate::i18n::tr(lang, "Tint:"));
-            if let Some(v) = sized(ui, &mut |ui| crate::widgets::number(ui, &key("tint"), rule["tint"].as_f64().map(|t| t * 100.0), "%", 80.0, 0)) {
-                d.fields.insert(key("tint"), json!((v / 100.0).clamp(0.0, 1.0)));
-            }
-            crate::rtl::label(ui, crate::i18n::tr(lang, "Width:"));
-            let column = rule["columnWidth"].as_bool().unwrap_or(true);
-            egui::ComboBox::from_id_salt(("rule_width", which))
-                .selected_text(crate::rtl::widget(ui, crate::i18n::tr(lang, if column { "Column" } else { "Text" })))
-                .width(130.0)
-                .show_ui(ui, |ui| {
-                    for (v, label) in [(true, "Column"), (false, "Text")] {
-                        if ui.selectable_label(v == column, crate::rtl::widget(ui, crate::i18n::tr(lang, label))).clicked() {
-                            d.fields.insert(key("columnWidth"), json!(v));
-                        }
-                    }
-                });
-            ui.end_row();
-            crate::rtl::label(ui, crate::i18n::tr(lang, "Offset:"));
-            if let Some(v) = sized(ui, &mut |ui| crate::widgets::measure(ui, &key("offset"), rule["offset"].as_f64(), v_units, 80.0)) {
-                d.fields.insert(key("offset"), json!(v));
-            }
-            ui.end_row();
-            for (label, field) in [("Left Indent:", "leftIndent"), ("Right Indent:", "rightIndent")] {
-                crate::rtl::label(ui, crate::i18n::tr(lang, label));
-                if let Some(v) = sized(ui, &mut |ui| crate::widgets::measure(ui, &key(field), rule[field].as_f64(), h_units, 80.0)) {
-                    d.fields.insert(key(field), json!(v));
-                }
-            }
-            ui.end_row();
-        });
-    });
-}
-
-/// Document Footnote Options: Numbering and Formatting / Layout tabs.
-fn footnote_options(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    ui.horizontal(|ui| {
-        for (tab, label) in [("numbering", "Numbering and Formatting"), ("layout", "Layout")] {
-            if ui.selectable_label(d.s("tab") == tab, crate::rtl::widget(ui, crate::i18n::tr(&app.ui.language, label))).clicked() {
-                d.fields.insert("tab".into(), json!(tab));
-            }
-        }
-    });
-    ui.separator();
-    let head = |ui: &mut egui::Ui, t: &str| {
-        ui.add_space(4.0);
-        crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, t)).font(semibold(12.0)));
-    };
-    if d.s("tab") == "layout" {
-        head(ui, "Spacing Options");
-        egui::Grid::new("fn_sp").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Minimum Space Before First Footnote:"));
-            text_field(ui, d, "spaceBefore", 70.0);
-            ui.end_row();
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Space Between Footnotes:"));
-            text_field(ui, d, "spaceBetween", 70.0);
-            ui.end_row();
-        });
-        head(ui, "First Baseline");
-        egui::Grid::new("fn_fb").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Offset:"));
-            translated_combo(
-                &app.ui.language,
-                ui,
-                d,
-                "firstBaseline",
-                &[
-                    ("ascent", "Ascent"),
-                    ("capHeight", "Cap Height"),
-                    ("leading", "Leading"),
-                    ("xHeight", "x Height"),
-                    ("emboxHeight", "Em Box Height"),
-                    ("fixed", "Fixed"),
-                ],
-            );
-            ui.end_row();
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Min:"));
-            text_field(ui, d, "firstBaselineMin", 70.0);
-            ui.end_row();
-        });
-        check(ui, d, "spanColumns", crate::i18n::tr(&app.ui.language, "Span Footnotes Across Columns"));
-        head(ui, "Rule Above");
-        check(ui, d, "rule.on", crate::i18n::tr(&app.ui.language, "Rule On"));
-        egui::Grid::new("fn_rule").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Weight:"));
-            text_field(ui, d, "rule.weight", 60.0);
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Color:"));
-            let swatches: Vec<String> = app.session.active().map(|st| st.doc.swatches.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
-            let opts: Vec<(&str, &str)> = swatches.iter().map(|n| (n.as_str(), n.as_str())).collect();
-            combo(ui, d, "rule.color", &opts);
-            ui.end_row();
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Width:"));
-            text_field(ui, d, "rule.width", 60.0);
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Offset:"));
-            text_field(ui, d, "rule.offset", 60.0);
-            ui.end_row();
-            crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Left Indent:"));
-            text_field(ui, d, "rule.leftIndent", 60.0);
-            ui.end_row();
-        });
-        return;
-    }
-    head(ui, "Numbering");
-    egui::Grid::new("fn_num").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Style:"));
-        translated_combo(
-            &app.ui.language,
-            ui,
-            d,
-            "style",
-            &[
-                ("arabic", "1, 2, 3, 4..."),
-                ("upperRoman", "I, II, III, IV..."),
-                ("lowerRoman", "i, ii, iii, iv..."),
-                ("upperLetters", "A, B, C, D..."),
-                ("lowerLetters", "a, b, c, d..."),
-                ("arabicLeadingZero", "01, 02, 03..."),
-                ("symbols", "*, †, ‡, §..."),
-            ],
-        );
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Start at:"));
-        text_field(ui, d, "startAt", 60.0);
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Restart Numbering Every:"));
-        translated_combo(
-            &app.ui.language,
-            ui,
-            d,
-            "restart",
-            &[("never", "Never (continuous)"), ("page", "Page"), ("spread", "Spread"), ("section", "Section")],
-        );
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Show Prefix/Suffix in:"));
-        translated_combo(
-            &app.ui.language,
-            ui,
-            d,
-            "affixIn",
-            &[("none", "None"), ("reference", "Footnote Reference"), ("text", "Footnote Text"), ("both", "Both")],
-        );
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Prefix:"));
-        text_field(ui, d, "prefix", 60.0);
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Suffix:"));
-        text_field(ui, d, "suffix", 60.0);
-        ui.end_row();
-    });
-    head(ui, "Footnote Reference Number in Text");
-    egui::Grid::new("fn_ref").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Position:"));
-        translated_combo(
-            &app.ui.language,
-            ui,
-            d,
-            "refPosition",
-            &[
-                ("superscript", "Apply Superscript"),
-                ("subscript", "Apply Subscript"),
-                ("normal", "Apply Normal"),
-                ("otSuperscript", "OpenType Superscript"),
-            ],
-        );
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Character Style:"));
-        style_combo(app, ui, d, "refCharStyle", true);
-        ui.end_row();
-    });
-    head(ui, "Footnote Formatting");
-    egui::Grid::new("fn_fmt").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Paragraph Style:"));
-        style_combo(app, ui, d, "paraStyle", false);
-        ui.end_row();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Separator:"));
-        text_field(ui, d, "separator", 60.0);
-        ui.end_row();
-    });
+/// The built-in stroke types a paragraph rule can have (Paragraph Rules › Type).
+fn rule_types() -> Vec<designcraft_doc::StrokeType> {
+    use designcraft_doc::StrokeType as T;
+    vec![
+        T::Solid,
+        T::ThickThick,
+        T::ThickThin,
+        T::ThickThinThick,
+        T::ThinThick,
+        T::ThinThickThin,
+        T::ThinThin,
+        T::Dashed { pattern: vec![12.0, 4.0] },
+        T::Dotted,
+        T::Hashed,
+        T::Wavy,
+    ]
 }
 
 /// One parameter of a command, parsed from its params documentation
@@ -3579,9 +3516,20 @@ pub fn command_fields(doc: &str) -> Vec<CommandField> {
         }
         let word = spec.split_whitespace().next().unwrap_or("");
         let choices: Vec<String> =
-            if word.contains('|') && word.split('|').all(ident) { word.split('|').map(str::to_string).collect() } else { vec![] };
+            // `name|index` says how the value may be written, not what it is: a layout, a page or a style named in a text field.
+            if word.contains('|') && word.split('|').all(ident) && !matches!(word, "name|index" | "index|name") {
+                word.split('|').map(str::to_string).collect()
+            } else {
+                vec![]
+            };
         let boolean = spec.starts_with("bool") || spec.starts_with("true|false") || spec.starts_with("true") && spec.len() <= 5;
-        out.push(CommandField { key: key.into(), optional, choices: if boolean { vec![] } else { choices }, boolean, hint: spec.into() });
+        out.push(CommandField {
+            key: key.into(),
+            optional,
+            choices: if boolean { vec![] } else { choices },
+            boolean,
+            hint: spec.trim_start_matches(['|', ' ']).into(),
+        });
     }
     out
 }
@@ -3601,93 +3549,146 @@ fn humanize(key: &str) -> String {
     s
 }
 
-/// A form for any command, from its parameter documentation.
-fn command_form(app: &crate::DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let doc = designcraft_engine::find_command(&d.id[4..]).map_or("", |c| c.params);
-    let fields = command_fields(doc);
-    let dim = crate::theme::Tokens::get(ui.ctx()).text_dim;
-    egui::Grid::new("cmdform").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        for f in &fields {
-            ui.label(crate::rtl::widget(
-                ui,
-                format!("{}{}", crate::i18n::tr(&app.ui.language, &humanize(&f.key)), if f.optional { "" } else { " *" }),
-            ));
-            if f.boolean {
-                check(ui, d, &f.key, "");
-            } else if !f.choices.is_empty() {
-                let mut opts: Vec<(&str, &str)> = vec![("", "—")];
-                let labels: Vec<_> = f.choices.iter().map(|c| humanize(c)).collect();
-                opts.extend(f.choices.iter().zip(&labels).map(|(value, label)| (value.as_str(), crate::i18n::tr(&app.ui.language, label))));
-                combo(ui, d, &f.key, &opts);
-            } else {
-                let mut s = d.s(&f.key);
-                let hint = if f.hint.is_empty() { String::new() } else { f.hint.clone() };
-                if ui.add(egui::TextEdit::singleline(&mut s).hint_text(egui::RichText::new(hint).color(dim)).desired_width(240.0)).changed() {
-                    d.fields.insert(f.key.clone(), Value::String(s));
-                }
-            }
-            ui.end_row();
+/// Alternate Layout Options: the size fields start at the layout's first page's size (`sizeWas`),
+/// and one left as it was isn't sent: it would resize every page of the layout to it.
+fn drop_unchanged_size(d: &Dialog, p: &mut Map<String, Value>) {
+    let num = |v: Option<&Value>| match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let was = d.fields.get("sizeWas").and_then(Value::as_array);
+    for (k, key) in ["width", "height"].into_iter().enumerate() {
+        let before = num(was.and_then(|a| a.get(k)));
+        if num(p.get(key)).zip(before).is_some_and(|(now, before)| (now - before).abs() < 1e-6) {
+            p.remove(key);
         }
-    });
-    if let Some(st) = d.fields.get("status").and_then(Value::as_str) {
-        ui.label(egui::RichText::new(st).color(crate::theme::Tokens::get(ui.ctx()).text_dim));
     }
 }
 
 const STEP_AND_REPEAT: &str = "cmd:edit.stepAndRepeat";
+pub(crate) const CORNER_OPTIONS: &str = "cmd:object.cornerOptions";
+const TOC: &str = "cmd:toc.generate";
+
+/// One included style of the Table of Contents dialog, as `toc.generate` takes it, with the
+/// separator in the dialog's notation (`^t` a tab).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TocRow {
+    style: String,
+    level: u8,
+    entry_style: String,
+    page_number: String,
+    separator: String,
+    /// Character styles of the page number and the separator; "" is [None].
+    page_number_style: String,
+    separator_style: String,
+    sort: bool,
+}
+
+fn toc_separator_shown(s: &str) -> String {
+    designcraft_doc::story::toc_separator_notation(s)
+}
+
+fn toc_separator_typed(s: &str) -> String {
+    designcraft_doc::story::toc_separator_text(s)
+}
+
+/// Appends the special-character `code` (such as `^y`) to the separator field's notation. A
+/// trailing unescaped caret is a literal caret: it's escaped first, so it doesn't swallow the code.
+fn toc_separator_append(field: &mut String, code: &str) {
+    if field.chars().rev().take_while(|&c| c == '^').count() % 2 == 1 {
+        field.push('^');
+    }
+    field.push_str(code);
+}
+
+fn toc_rows(d: &Dialog) -> Vec<TocRow> {
+    d.fields.get("included").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+/// Layout › Table of Contents…: prefilled from the document's table of contents when it has one.
+pub fn open_toc(app: &mut DesignApp) {
+    let Some(st) = app.session.active() else { return };
+    let d = &st.doc;
+    let styles: Vec<&str> = d.styles.paragraph.iter().map(|p| p.name.as_str()).filter(|n| *n != designcraft_doc::NO_PARA_STYLE).collect();
+    let char_styles: Vec<&str> = d.styles.character.iter().map(|c| c.name.as_str()).filter(|n| *n != designcraft_doc::NO_CHAR_STYLE).collect();
+    let toc = d.toc.as_ref().filter(|t| d.story(t.story).is_some());
+    let rows: Vec<TocRow> = toc
+        .map(|t| {
+            t.entries
+                .iter()
+                .map(|e| TocRow {
+                    style: e.style.clone(),
+                    level: e.level,
+                    entry_style: e.entry_style.clone().unwrap_or_default(),
+                    page_number: match (t.page_numbers, e.page_number) {
+                        (false, _) | (_, designcraft_doc::TocPageNumber::None) => "none",
+                        (_, designcraft_doc::TocPageNumber::Before) => "before",
+                        _ => "after",
+                    }
+                    .into(),
+                    separator: toc_separator_shown(e.separator.as_deref().unwrap_or("\t")),
+                    page_number_style: e.page_number_style.clone().unwrap_or_default(),
+                    separator_style: e.separator_style.clone().unwrap_or_default(),
+                    sort: e.sort,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fields = json!({
+        "title": toc.map_or("Contents", |t| t.title.as_str()),
+        "titleStyle": toc.and_then(|t| t.title_style.clone()).unwrap_or_default(),
+        "included": rows,
+        "selected": 0,
+        "styles": styles,
+        "charStyles": char_styles,
+        "hasToc": toc.is_some(),
+        "replace": toc.is_some(),
+        "createBookmarks": toc.is_none_or(|t| t.create_bookmarks),
+    });
+    app.ui.dialog = Some(Dialog::new(TOC, fields));
+}
+
+/// The dialog's fields as `toc.generate` params. A new frame goes on the page in view.
+fn toc_params(app: &DesignApp, d: &Dialog) -> Value {
+    let entries: Vec<Value> = toc_rows(d)
+        .iter()
+        .map(|r| {
+            let mut e = json!({"style": r.style, "level": r.level, "separator": toc_separator_typed(&r.separator)});
+            if !r.entry_style.is_empty() {
+                e["entryStyle"] = json!(r.entry_style);
+            }
+            if !r.page_number.is_empty() {
+                e["pageNumber"] = json!(r.page_number);
+            }
+            if !r.page_number_style.is_empty() {
+                e["pageNumberStyle"] = json!(r.page_number_style);
+            }
+            if !r.separator_style.is_empty() {
+                e["separatorStyle"] = json!(r.separator_style);
+            }
+            if r.sort {
+                e["sort"] = json!(true);
+            }
+            e
+        })
+        .collect();
+    let mut p = json!({"title": d.s("title"), "entries": entries, "replace": d.b("replace"), "createBookmarks": d.b("createBookmarks")});
+    let title_style = d.s("titleStyle");
+    if !title_style.is_empty() {
+        p["titleStyle"] = json!(title_style);
+    }
+    if let Some(page) = crate::canvas::current_page(app) {
+        p["page"] = json!(page + 1);
+    }
+    p
+}
+
 /// The params a previewing dialog shows on the page (its interaction is open while it is set).
 const PREVIEWED: &str = "_previewed";
-
-/// Edit › Step and Repeat, as in InDesign: Repeat (Count, or Rows and Columns with Create as a
-/// grid), Offset (Vertical, Horizontal, in the document's ruler units) and Preview, which shows
-/// the copies on the page while the dialog is open.
-fn step_and_repeat_dialog(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let (hu, vu) = app.session.active().map_or((Unit::Picas, Unit::Picas), |s| (s.doc.settings.horizontal_units, s.doc.settings.vertical_units));
-    for (k, v) in [
-        ("count", json!("1")),
-        ("rows", json!("1")),
-        ("columns", json!("1")),
-        ("vertical", json!(format_measure(12.0, vu))),
-        ("horizontal", json!(format_measure(12.0, hu))),
-    ] {
-        d.fields.entry(k).or_insert(v);
-    }
-    let lang = app.ui.language.clone();
-    let tr = |s: &str| crate::i18n::tr(&lang, s).to_string();
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            crate::rtl::label(ui, egui::RichText::new(tr("Repeat")).font(semibold(12.0)));
-            egui::Grid::new("sr_repeat").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                let grid = d.b("grid");
-                let fields: &[(&str, &str)] = if grid { &[("rows", "Rows:"), ("columns", "Columns:")] } else { &[("count", "Count:")] };
-                for (k, l) in fields {
-                    crate::rtl::label(ui, tr(l));
-                    text_field(ui, d, k, 70.0);
-                    ui.end_row();
-                }
-                crate::rtl::label(ui, "");
-                check(ui, d, "grid", &tr("Create as a grid"));
-                ui.end_row();
-            });
-            ui.add_space(10.0);
-            crate::rtl::label(ui, egui::RichText::new(tr("Offset")).font(semibold(12.0)));
-            ui.horizontal(|ui| {
-                for (k, l) in [("vertical", "Vertical:"), ("horizontal", "Horizontal:")] {
-                    crate::rtl::label(ui, tr(l));
-                    text_field(ui, d, k, 80.0);
-                    ui.add_space(12.0);
-                }
-            });
-        });
-        ui.add_space(32.0);
-        check(ui, d, "preview", &tr("Preview"));
-    });
-    step_and_repeat_preview(app, d);
-    if let Some(st) = d.fields.get("status").and_then(Value::as_str) {
-        ui.add_space(6.0);
-        crate::rtl::label(ui, egui::RichText::new(st).color(crate::theme::Tokens::get(ui.ctx()).text_dim));
-    }
-}
+/// The uid of the document a Text Frame Options preview is shown in.
+const PREVIEW_DOC: &str = "_previewDoc";
 
 /// `edit.stepAndRepeat`'s params from the dialog: whole counts, offsets in the ruler units
 /// (or any unit typed: "-0.75 in", "3p"). Empty fields are 1 copy and 1p0.
@@ -3748,1103 +3749,261 @@ fn step_and_repeat_preview(app: &mut DesignApp, d: &mut Dialog) {
     d.fields.insert(PREVIEWED.into(), params);
 }
 
-/// New Cross-Reference: link to a paragraph (paragraph styles on the left, their paragraphs on
-/// the right) or a text anchor, with a cross-reference format.
-fn insert_xref(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
+/// The corners of Object › Corner Options, in `object.cornerOptions` path order (top-left,
+/// top-right, bottom-right, bottom-left), with the tip InDesign gives each.
+const CORNERS: [(&str, &str); 4] = [("0", "Top Left:"), ("1", "Top Right:"), ("2", "Bottom Right:"), ("3", "Bottom Left:")];
+
+/// The Corner Options dialog's fields from the first selected object's corners, once: each
+/// corner's size (in the ruler units) and shape, linked when all four are the same.
+fn seed_corner_options(app: &DesignApp, d: &mut Dialog) {
+    use designcraft_geom::corners::Corner;
     let Some(st) = app.session.active() else { return };
-    let doc = &st.doc;
-    let all = "[All Paragraphs]";
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Link To:"));
-        combo(ui, d, "linkTo", &[("paragraph", "Paragraph"), ("anchor", "Text Anchor")]);
-    });
-    ui.add_space(6.0);
-    let dim = crate::theme::Tokens::get(ui.ctx()).text_dim;
-    if d.s("linkTo") == "anchor" {
-        egui::ScrollArea::vertical().id_salt("xr_anchors").max_height(220.0).max_width(460.0).show(ui, |ui| {
-            let mut any = false;
-            for st in doc.stories.values() {
-                for a in &st.anchors {
-                    any = true;
-                    let key = format!("a:{}", a.id);
-                    if ui.selectable_label(d.s("target") == key, &a.name).clicked() {
-                        d.fields.insert("target".into(), json!(key));
-                    }
-                }
-            }
-            if !any {
-                ui.label(crate::rtl::widget(
-                    ui,
-                    egui::RichText::new(crate::i18n::tr(&app.ui.language, "No text anchors in this document.")).color(dim),
-                ));
-            }
-        });
-    } else {
-        let mut styles: Vec<String> = vec![all.to_string()];
-        styles.extend(doc.styles.paragraph.iter().map(|s| s.name.clone()));
-        let cur_style = if d.s("style").is_empty() { all.to_string() } else { d.s("style") };
-        ui.horizontal_top(|ui| {
-            let col = |w: f32| (egui::vec2(w, 240.0), egui::Layout::top_down(egui::Align::Min));
-            let (sz, lay) = col(180.0);
-            ui.allocate_ui_with_layout(sz, lay, |ui| {
-                egui::ScrollArea::vertical().id_salt("xr_styles").auto_shrink([false, false]).show(ui, |ui| {
-                    for name in &styles {
-                        if ui.selectable_label(*name == cur_style, name).clicked() {
-                            d.fields.insert("style".into(), json!(name));
-                        }
-                    }
-                })
-            });
-            ui.add_space(8.0);
-            let (sz, lay) = col(330.0);
-            ui.allocate_ui_with_layout(sz, lay, |ui| {
-                egui::ScrollArea::vertical().id_salt("xr_paras").auto_shrink([false, false]).show(ui, |ui| {
-                    for st in doc.stories.values().filter(|s| !s.frames.is_empty()) {
-                        for (pi, r) in st.para_ranges().into_iter().enumerate() {
-                            if cur_style != all && st.paras[pi].style != cur_style {
-                                continue;
-                            }
-                            let text = designcraft_doc::xref::clean(&st.text[r]);
-                            if text.is_empty() {
-                                continue;
-                            }
-                            let short: String = text.chars().take(52).collect();
-                            let key = format!("{}:{pi}", st.id.0);
-                            if ui.selectable_label(d.s("target") == key, short).clicked() {
-                                d.fields.insert("target".into(), json!(key));
-                            }
-                        }
-                    }
-                })
-            });
-        });
+    d.unit = st.doc.settings.horizontal_units;
+    if d.fields.contains_key("_seeded") {
+        return;
     }
-    ui.add_space(8.0);
-    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Cross-Reference Format")).font(semibold(12.0)));
-    let names: Vec<String> = doc.xref_formats.iter().map(|f| f.name.clone()).collect();
-    if d.s("format").is_empty() {
-        d.fields.insert("format".into(), json!(names.first().cloned().unwrap_or_default()));
+    let corners: [Corner; 4] = st.selection.items.iter().find_map(|id| st.doc.item(*id)).map(|it| it.corners.corners).unwrap_or_default();
+    for ((k, _), c) in CORNERS.iter().zip(corners) {
+        d.fields.entry(format!("size{k}")).or_insert(json!(format_measure(c.size, d.unit)));
+        d.fields.entry(format!("shape{k}")).or_insert(serde_json::to_value(c.shape).unwrap_or(json!("none")));
     }
-    let opts: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
-    ui.horizontal(|ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Format:"));
-        combo(ui, d, "format", &opts);
-    });
-    if let Some(m) = d.fields.get("status").and_then(Value::as_str) {
-        ui.label(egui::RichText::new(m).color(dim));
-    }
+    let first = corners[0];
+    d.fields.entry("link").or_insert(json!(corners.iter().all(|c| *c == first)));
+    d.fields.insert("_seed".into(), json!(corner_fields(d)));
+    d.fields.insert("_seeded".into(), json!(true));
 }
 
-/// Color Picker: saturation/brightness field and hue slider, with RGB, CMYK and hex fields.
-fn color_picker(ui: &mut egui::Ui, d: &mut Dialog) {
-    let hex = d.s("hex");
-    let mut c = designcraft_color::Color::from_hex(&hex).map(|c| c.to_rgb()).map_or(egui::Color32::BLACK, |[r, g, b]| {
-        egui::Color32::from_rgb((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8)
-    });
-    let before = c;
-    ui.horizontal_top(|ui| {
-        egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque);
-        ui.vertical(|ui| {
-            let mut rgb = [c.r() as f32, c.g() as f32, c.b() as f32];
-            egui::Grid::new("cp_rgb").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
-                for (k, l) in ["R", "G", "B"].iter().enumerate() {
-                    ui.label(*l);
-                    ui.add(egui::DragValue::new(&mut rgb[k]).range(0.0..=255.0));
-                    ui.end_row();
-                }
-            });
-            c = egui::Color32::from_rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8);
-            let col = designcraft_color::Color::rgb8(c.r(), c.g(), c.b());
-            let [cc, m, y, k] = col.to_cmyk();
-            ui.add_space(6.0);
-            ui.label(format!("C {:.0}%  M {:.0}%  Y {:.0}%  K {:.0}%", cc * 100.0, m * 100.0, y * 100.0, k * 100.0));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("#");
-                let mut h = format!("{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
-                if ui.add(egui::TextEdit::singleline(&mut h).desired_width(70.0)).changed()
-                    && let Some(n) = designcraft_color::Color::from_hex(&h)
-                {
-                    let [r, g, b] = n.to_rgb();
-                    c = egui::Color32::from_rgb((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8);
-                }
-            });
-        });
-    });
-    if c != before {
-        d.fields.insert("hex".into(), json!(format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())));
-    }
+/// Each corner's size and shape fields, in `CORNERS` order.
+fn corner_fields(d: &Dialog) -> Vec<(String, String)> {
+    CORNERS.iter().map(|(k, _)| (d.s(&format!("size{k}")), d.s(&format!("shape{k}")))).collect()
 }
 
-/// Find/Replace Font: the document's fonts (missing ones first, flagged) and a replacement.
-fn find_font(app: &mut DesignApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    // Listed once when the dialog opens (it scans every story).
-    if !d.fields.contains_key("_fonts") {
-        let list = app.session.execute("font.list", &json!({})).unwrap_or_default();
-        d.fields.insert("_fonts".into(), list);
+/// The corners edited since the dialog opened: changed from the first object's, or set by a
+/// linked edit (all four, even one that was already the value).
+fn edited_corners(d: &Dialog) -> [bool; 4] {
+    let touched: [bool; 4] = d.fields.get("_touched").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let seed: Vec<(String, String)> = d.fields.get("_seed").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let now = corner_fields(d);
+    std::array::from_fn(|i| touched[i] || seed.get(i) != now.get(i))
+}
+
+/// Linked corners: a corner changed since the dialog last looked (size or shape, typed or set
+/// over the control channel) is all four.
+fn link_corners(d: &mut Dialog) {
+    let now = corner_fields(d);
+    let seen: Vec<(String, String)> = d.fields.get("_corners").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_else(|| now.clone());
+    let mut now = now;
+    let mut touched: [bool; 4] = d.fields.get("_touched").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    for (t, (a, b)) in touched.iter_mut().zip(now.iter().zip(&seen)) {
+        *t |= a != b;
     }
-    let fonts = d.fields.get("_fonts").and_then(Value::as_array).cloned().unwrap_or_default();
-    let missing = fonts.iter().filter(|f| f["missing"] == true || f["styleMissing"] == true).count();
-    crate::rtl::label(
-        ui,
-        crate::i18n::tr(&app.ui.language, "Fonts in Document: {count}    Missing: {missing}")
-            .replace("{count}", &fonts.len().to_string())
-            .replace("{missing}", &missing.to_string()),
-    );
-    egui::ScrollArea::vertical().id_salt("ff_list").max_height(180.0).show(ui, |ui| {
-        for f in &fonts {
-            let (fam, st) = (f["family"].as_str().unwrap_or(""), f["style"].as_str().unwrap_or(""));
-            let warn = f["missing"] == true || f["styleMissing"] == true;
-            let label = format!("{}{fam} {st}", if warn { "\u{26A0} " } else { "" });
-            let on = d.s("family") == fam && d.s("style") == st;
-            let mut text = egui::RichText::new(label);
-            if warn {
-                text = text.color(egui::Color32::from_rgb(0xe5, 0x4b, 0x4b));
-            }
-            if ui.selectable_label(on, text).clicked() {
-                d.fields.insert("family".into(), json!(fam));
-                d.fields.insert("style".into(), json!(st));
-            }
+    if d.b("link")
+        && let Some(i) = now.iter().zip(&seen).position(|(a, b)| a != b)
+        && let Some(changed) = now.get(i).cloned()
+    {
+        // The exact points go with the text they were shown as.
+        let exact = CORNERS.get(i).and_then(|(k, _)| d.fields.get(&format!("_pt.size{k}")).cloned());
+        for (k, _) in &CORNERS {
+            d.fields.insert(format!("size{k}"), json!(changed.0));
+            d.fields.insert(format!("shape{k}"), json!(changed.1));
+            match &exact {
+                Some(points) => d.fields.insert(format!("_pt.size{k}"), points.clone()),
+                None => d.fields.remove(&format!("_pt.size{k}")),
+            };
         }
-    });
-    ui.add_space(8.0);
-    crate::rtl::label(ui, egui::RichText::new(crate::i18n::tr(&app.ui.language, "Replace With")).font(semibold(12.0)));
-    let db = crate::panels::fonts(app);
-    egui::Grid::new("ff_to").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Font Family:"));
-        if let Some(f) = crate::panels::font_combo(app, ui, "toFamily", &d.s("toFamily"), 170.0) {
-            d.fields.insert("toFamily".into(), json!(f));
+        now = vec![changed; CORNERS.len()];
+        touched = [true; 4];
+    }
+    d.fields.insert("_corners".into(), json!(now));
+    d.fields.insert("_touched".into(), json!(touched));
+}
+
+/// `object.cornerOptions`' params from the dialog: the corners edited, the others null (each
+/// selected object keeps its own). A size that does not parse, or a shape the dialog doesn't
+/// offer, is an error to show.
+fn corner_options_params(d: &Dialog) -> Result<Value, String> {
+    use designcraft_geom::corners::CornerShape;
+    let edited = edited_corners(d);
+    let mut corners = Vec::with_capacity(CORNERS.len());
+    for ((k, _), edited) in CORNERS.iter().zip(edited) {
+        let key = format!("size{k}");
+        let size =
+            d.m(&key).filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| format!("Enter a valid corner size, e.g. 12 or 3 mm: {}", d.s(&key)))?;
+        let shape: CornerShape = match d.fields.get(&format!("shape{k}")) {
+            None => CornerShape::default(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| format!("Choose a corner shape: {v} isn't one"))?,
+        };
+        corners.push(if edited { json!({"shape": shape, "size": size}) } else { Value::Null });
+    }
+    Ok(json!({"corners": corners}))
+}
+
+/// Preview on: the corners show on the frame (redone when a field changes); off: they go back.
+fn corner_options_preview(app: &mut DesignApp, d: &mut Dialog) {
+    let shown = d.fields.get(PREVIEWED).cloned();
+    if !d.b("preview") {
+        if shown.is_some() {
+            app.session.cancel_interaction();
+            d.fields.remove(PREVIEWED);
+            d.fields.remove("status");
         }
-        ui.end_row();
-        let styles = db.styles(&d.s("toFamily"));
-        let st_opts: Vec<(&str, &str)> = styles.iter().map(|s| (s.as_str(), s.as_str())).collect();
-        crate::rtl::label(ui, crate::i18n::tr(&app.ui.language, "Font Style:"));
-        combo(ui, d, "toStyle", &st_opts);
-        ui.end_row();
-    });
-    ui.label(crate::rtl::widget(
-        ui,
-        egui::RichText::new(crate::i18n::tr(&app.ui.language, "OK changes all: text and paragraph/character styles."))
-            .color(crate::theme::Tokens::get(ui.ctx()).text_dim)
-            .size(11.0),
-    ));
+        return;
+    }
+    let params = match corner_options_params(d) {
+        Ok(p) => p,
+        Err(e) => {
+            d.fields.insert("status".into(), json!(e));
+            return;
+        }
+    };
+    if shown.as_ref() == Some(&params) {
+        return;
+    }
+    if shown.is_none()
+        && let Err(e) = app.session.begin_interaction("Corner Options")
+    {
+        d.fields.insert("status".into(), json!(e.to_string()));
+        return;
+    }
+    match app.session.preview("object.cornerOptions", params.clone()) {
+        Ok(()) => d.fields.remove("status"),
+        Err(e) => d.fields.insert("status".into(), json!(e.to_string())),
+    };
+    d.fields.insert(PREVIEWED.into(), params);
+}
+
+/// `N` numbers from a dialog field holding a JSON array.
+fn nums<const N: usize>(d: &Dialog, k: &str) -> Option<[f64; N]> {
+    let a = d.fields.get(k)?.as_array()?;
+    if a.len() != N {
+        return None;
+    }
+    let mut out = [0.0; N];
+    for (o, v) in out.iter_mut().zip(a) {
+        *o = v.as_f64().filter(|x| x.is_finite())?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn step_and_repeat_dialog_previews_and_makes_the_copies_as_one_undo_step() {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({})).unwrap();
-        let id = app.run("frame.create", json!({"rect": [72, 600, 540, 640]})).unwrap()["id"].as_u64().unwrap();
-        app.run("selection.set", json!({"ids": [id]})).unwrap();
-        let open = |app: &mut DesignApp| {
-            crate::menus::activate(app, "edit.stepAndRepeat", &Value::Null);
-            assert_eq!(app.ui.dialog.as_ref().map(|d| d.id.as_str()), Some(STEP_AND_REPEAT));
-        };
-        let set = |app: &mut DesignApp, k: &str, v: Value| {
-            app.ui.dialog.as_mut().unwrap().fields.insert(k.into(), v);
-        };
-        let items = |app: &DesignApp| app.session.doc().unwrap().doc.spreads[0].items.len();
-        let undo = |app: &DesignApp| app.session.doc().unwrap().history.undo.len();
-        let (n0, u0) = (items(&app), undo(&app));
-        let ctx = dialog_context("en");
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
-        open(&mut app);
-        dialog_frame(&mut app, &ctx, screen, vec![]);
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        for expected in ["Step and Repeat", "Repeat", "Count:", "Create as a grid", "Offset", "Vertical:", "Horizontal:", "Preview", "OK", "Cancel"] {
-            visible_label(&labels, screen, expected);
-        }
-        // Preview: the copies show, and change with the fields, without an undo step.
-        set(&mut app, "count", json!("5"));
-        set(&mut app, "vertical", json!("-0.75 in"));
-        set(&mut app, "horizontal", json!("0"));
-        set(&mut app, "preview", json!(true));
-        dialog_frame(&mut app, &ctx, screen, vec![]);
-        assert_eq!((items(&app), undo(&app)), (n0 + 5, u0));
-        set(&mut app, "count", json!("3"));
-        dialog_frame(&mut app, &ctx, screen, vec![]);
-        assert_eq!(items(&app), n0 + 3);
-        set(&mut app, "preview", json!(false));
-        dialog_frame(&mut app, &ctx, screen, vec![]);
-        assert_eq!(items(&app), n0, "Preview off takes them away");
-        set(&mut app, "preview", json!(true));
-        dialog_frame(&mut app, &ctx, screen, vec![]);
-        assert_eq!(items(&app), n0 + 3);
-        // Cancel puts the document back.
-        cancel(&mut app);
-        assert!(app.ui.dialog.is_none());
-        assert_eq!((items(&app), undo(&app)), (n0, u0));
-        // OK after a preview makes the copies once, as one undo step, 0.75 in apart.
-        app.run("selection.set", json!({"ids": [id]})).unwrap();
-        open(&mut app);
-        set(&mut app, "count", json!("2"));
-        set(&mut app, "vertical", json!("-0.75 in"));
-        set(&mut app, "horizontal", json!("0"));
-        set(&mut app, "preview", json!(true));
-        dialog_frame(&mut app, &ctx, screen, vec![]);
-        let r = confirm(&mut app).unwrap();
-        assert_eq!((items(&app), undo(&app)), (n0 + 2, u0 + 1));
-        let last = r["ids"][1].as_u64().unwrap();
-        let top = app.session.doc().unwrap().doc.item(designcraft_doc::ItemId(last)).unwrap().bounds().min_y();
-        assert!((top - (600.0 - 108.0)).abs() < 1e-6, "{top}");
-        // Create as a grid: Rows × Columns cells, the original being one.
-        app.run("selection.set", json!({"ids": [id]})).unwrap();
-        open(&mut app);
-        set(&mut app, "grid", json!(true));
-        set(&mut app, "rows", json!("2"));
-        set(&mut app, "columns", json!("3"));
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        visible_label(&labels, screen, "Rows:");
-        visible_label(&labels, screen, "Columns:");
-        assert_eq!(confirm(&mut app).unwrap()["created"], 5);
-        // A value that isn't a measure keeps the dialog open and says so.
-        open(&mut app);
-        set(&mut app, "vertical", json!("up"));
-        assert!(confirm(&mut app).is_err());
-        let d = app.ui.dialog.as_ref().unwrap();
-        assert_eq!(d.s("status"), "Invalid value: up");
-    }
+/// The Color Picker's components: the one picked runs along the slider, the other two of its
+/// space across the field (InDesign's, as Photoshop's: R puts B across and G up).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickComp {
+    H,
+    S,
+    Br,
+    L,
+    A,
+    Lb,
+    R,
+    G,
+    Bl,
+}
 
-    fn dialog_context(language: &str) -> egui::Context {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx, language);
-        crate::theme::apply(&ctx, &crate::theme::Tokens::for_brightness(crate::theme::Brightness::default()));
-        ctx
-    }
+impl PickComp {
+    const ALL: [PickComp; 9] =
+        [PickComp::H, PickComp::S, PickComp::Br, PickComp::L, PickComp::A, PickComp::Lb, PickComp::R, PickComp::G, PickComp::Bl];
 
-    fn dialog_frame(app: &mut DesignApp, ctx: &egui::Context, screen: egui::Rect, events: Vec<egui::Event>) -> Vec<(String, egui::Rect, egui::Rect)> {
-        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
-        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
-            show(app, ui.ctx());
-        });
-        output.textures_delta.clear();
-        fn collect(shape: &egui::Shape, clip: egui::Rect, labels: &mut Vec<(String, egui::Rect, egui::Rect)>) {
-            match shape {
-                egui::Shape::Text(t) => labels.push((t.galley.job.text.clone(), t.visual_bounding_rect(), clip)),
-                egui::Shape::Vec(shapes) => {
-                    for s in shapes {
-                        collect(s, clip, labels);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut labels = Vec::new();
-        for shape in output.shapes {
-            collect(&shape.shape, shape.clip_rect, &mut labels);
-        }
-        labels
-    }
-
-    fn visible_label(labels: &[(String, egui::Rect, egui::Rect)], screen: egui::Rect, expected: &str) -> egui::Rect {
-        let (_, rect, clip) = labels.iter().find(|(text, _, _)| text.trim() == expected).unwrap_or_else(|| panic!("{expected} is painted"));
-        assert!(screen.contains_rect(*rect), "{expected} must stay on screen: {rect:?}");
-        assert!(clip.contains_rect(*rect), "{expected} must not be clipped: {rect:?}, {clip:?}");
-        *rect
-    }
-
-    fn click_dialog(app: &mut DesignApp, ctx: &egui::Context, screen: egui::Rect, pos: egui::Pos2) {
-        for pressed in [true, false] {
-            dialog_frame(
-                app,
-                ctx,
-                screen,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-                ],
-            );
+    fn key(self) -> &'static str {
+        match self {
+            PickComp::H => "h",
+            PickComp::S => "s",
+            PickComp::Br => "b",
+            PickComp::L => "l",
+            PickComp::A => "la",
+            PickComp::Lb => "lb",
+            PickComp::R => "r",
+            PickComp::G => "g",
+            PickComp::Bl => "bl",
         }
     }
 
-    fn scroll_dialog(app: &mut DesignApp, ctx: &egui::Context, screen: egui::Rect, pos: egui::Pos2, delta: egui::Vec2) {
-        dialog_frame(
-            app,
-            ctx,
-            screen,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE },
-            ],
-        );
-        // Let smooth wheel scrolling and scrollbar visibility settle before clicking.
-        for _ in 0..30 {
-            dialog_frame(app, ctx, screen, vec![]);
+    fn from_key(k: &str) -> PickComp {
+        PickComp::ALL.into_iter().find(|c| c.key() == k).unwrap_or(PickComp::R)
+    }
+}
+
+/// The colour the picker shows, in each of its spaces (HSB keeps its hue through greys).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Picked {
+    pub rgb: [f32; 3],
+    pub hsb: [f32; 3],
+    pub lab: [f32; 3],
+}
+
+impl Picked {
+    pub fn from_rgb(rgb: [f32; 3], hue: f32) -> Picked {
+        let rgb = rgb.map(|v| v.clamp(0.0, 1.0));
+        let c = designcraft_color::Color::Rgb { r: rgb[0], g: rgb[1], b: rgb[2] };
+        let mut hsb = c.to_hsb();
+        if hsb[1] <= 1e-4 || hsb[2] <= 1e-4 {
+            hsb[0] = hue;
+        }
+        let l = designcraft_color::cms::lab::srgb_to_lab(rgb);
+        Picked { rgb, hsb, lab: [l.l, l.a, l.b] }
+    }
+
+    fn from_hsb(hsb: [f32; 3]) -> Picked {
+        let hsb = [hsb[0].rem_euclid(360.0), hsb[1].clamp(0.0, 1.0), hsb[2].clamp(0.0, 1.0)];
+        let mut p = Picked::from_rgb(designcraft_color::Color::from_hsb(hsb[0], hsb[1], hsb[2]).to_rgb_uncalibrated(), hsb[0]);
+        p.hsb = hsb;
+        p
+    }
+
+    fn from_lab(lab: [f32; 3], hue: f32) -> Picked {
+        let lab = [lab[0].clamp(0.0, 100.0), lab[1].clamp(-128.0, 127.0), lab[2].clamp(-128.0, 127.0)];
+        let mut p = Picked::from_rgb(designcraft_color::cms::lab::lab_to_srgb(designcraft_color::cms::Lab::new(lab[0], lab[1], lab[2])), hue);
+        p.lab = lab;
+        p
+    }
+
+    pub fn hex(&self) -> String {
+        let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", q(self.rgb[0]), q(self.rgb[1]), q(self.rgb[2]))
+    }
+}
+
+/// The colour in the dialog's fields: `hex`, with the HSB hue and the Lab values kept while
+/// they round-trip (`_hsb`, `_lab`).
+fn picked_of(d: &Dialog) -> Picked {
+    let mut rgb = designcraft_color::Color::from_hex(&d.s("hex")).map_or([0.0; 3], |c| c.to_rgb_uncalibrated());
+    if let Some(raw) = nums::<3>(d, "rgb") {
+        let raw = raw.map(|x| (x / 255.0) as f32);
+        if Picked::from_rgb(raw, 0.0).hex() == Picked::from_rgb(rgb, 0.0).hex() {
+            rgb = raw;
         }
     }
-
-    #[test]
-    fn dialog_title_and_actions_fit_scaled_viewports() {
-        for language in ["en", "ar"] {
-            for size in [egui::vec2(1178.0, 814.0), egui::vec2(589.0, 407.0), egui::vec2(392.0, 271.0), egui::vec2(450.0, 280.0)] {
-                for (command, title) in [("app.preferences", "Preferences"), ("app.newDocumentDialog", "New Document")] {
-                    let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-                    app.ui.language = language.into();
-                    app.run("file.new", json!({})).unwrap();
-                    app.run(command, json!({})).unwrap();
-                    let ctx = dialog_context(language);
-                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                    for _ in 0..3 {
-                        dialog_frame(&mut app, &ctx, screen, vec![]);
-                    }
-                    let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-                    for expected in [title, "OK", "Cancel"] {
-                        visible_label(&labels, screen, crate::i18n::tr(language, expected));
-                    }
-                }
-            }
-        }
+    let hue = nums::<3>(d, "_hsb").map_or(0.0, |h| h[0] as f32);
+    let mut p = Picked::from_rgb(rgb, hue);
+    // The exact values the picker last set, while they still give this colour.
+    if let Some(h) = nums::<3>(d, "_hsb").map(|h| h.map(|v| v as f32))
+        && Picked::from_hsb(h).hex() == p.hex()
+    {
+        p.hsb = h;
     }
-
-    #[test]
-    fn preferences_sidebar_scroll_keeps_selected_options_visible() {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({})).unwrap();
-        app.run("app.preferences", json!({})).unwrap();
-        let ctx = dialog_context("en");
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(589.0, 407.0));
-        for _ in 0..3 {
-            dialog_frame(&mut app, &ctx, screen, vec![]);
-        }
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        let sidebar = visible_label(&labels, screen, "General").center();
-        assert!(
-            !labels.iter().any(|(text, rect, clip)| text == "File Handling" && clip.contains_rect(*rect)),
-            "last section starts below the sidebar"
-        );
-        scroll_dialog(&mut app, &ctx, screen, sidebar, egui::vec2(0.0, -600.0));
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        let files = visible_label(&labels, screen, "File Handling").center();
-        click_dialog(&mut app, &ctx, screen, files);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().s("section"), "files");
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        for expected in ["Document Recovery Data", "Save recovery data every:", "OK", "Cancel"] {
-            visible_label(&labels, screen, expected);
-        }
+    if let Some(l) = nums::<3>(d, "_lab").map(|l| l.map(|v| v as f32))
+        && Picked::from_lab(l, p.hsb[0]).hex() == p.hex()
+    {
+        p.lab = l;
     }
+    p
+}
 
-    #[test]
-    fn preferences_horizontal_scroll_reaches_clipped_options() {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("app.preferences", json!({})).unwrap();
-        let ctx = dialog_context("en");
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(450.0, 280.0));
-        for _ in 0..3 {
-            dialog_frame(&mut app, &ctx, screen, vec![]);
-        }
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        let body = visible_label(&labels, screen, "When Scaling").center();
-        let option = "Absolute Numbering (instead of Section Numbering)";
-        let (_, rect, clip) = labels.iter().find(|(text, _, _)| text == option).unwrap();
-        assert!(rect.right() > clip.right(), "rightmost option starts horizontally clipped: {rect:?}, {clip:?}");
-        scroll_dialog(&mut app, &ctx, screen, body, egui::vec2(-600.0, 0.0));
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        for expected in [option, "Preferences", "OK", "Cancel"] {
-            visible_label(&labels, screen, expected);
-        }
-        click_dialog(&mut app, &ctx, screen, visible_label(&labels, screen, option).center());
-        assert!(app.ui.dialog.as_ref().unwrap().b("absolutePageNumbers"));
-    }
-
-    #[test]
-    fn preferences_ok_saves_a_story_editor_size_that_loads_back() {
-        // `ui.dialog.set` takes any value; a size that isn't finite is saved as `null`.
-        let sizes = [(json!("nan"), 20.0), (json!("inf"), 20.0), (json!(null), 20.0), (json!(1e39), 36.0), (json!(3), 8.0), (json!(11), 11.0)];
-        for (size, want) in sizes {
-            let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-            app.run("file.new", json!({})).unwrap();
-            app.ui.story_editor_size = 20.0;
-            app.run("app.preferences", json!({})).unwrap();
-            app.ui.dialog.as_mut().unwrap().fields.insert("storyEditorSize".into(), size);
-            confirm(&mut app).unwrap();
-            let saved = serde_json::to_vec(&app.ui).unwrap();
-            assert_eq!(crate::UiState::from_preferences_json(&saved).unwrap().story_editor_size, want);
-        }
-    }
-
-    #[test]
-    fn new_document_vertical_scroll_reaches_last_field() {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("app.newDocumentDialog", json!({})).unwrap();
-        let ctx = dialog_context("en");
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(392.0, 271.0));
-        for _ in 0..3 {
-            dialog_frame(&mut app, &ctx, screen, vec![]);
-        }
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        let body = visible_label(&labels, screen, "Width").center();
-        let (_, rect, clip) = labels.iter().find(|(text, _, _)| text == "Primary Text Frame").unwrap();
-        assert!(rect.bottom() > clip.bottom(), "last field starts vertically clipped");
-        scroll_dialog(&mut app, &ctx, screen, body, egui::vec2(0.0, -600.0));
-        let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-        for expected in ["Primary Text Frame", "New Document", "OK", "Cancel"] {
-            visible_label(&labels, screen, expected);
-        }
-        click_dialog(&mut app, &ctx, screen, visible_label(&labels, screen, "Primary Text Frame").center());
-        assert!(app.ui.dialog.as_ref().unwrap().b("primaryTextFrame"));
-    }
-
-    #[test]
-    fn arabic_new_document_leftmost_fields_remain_reachable() {
-        for size in [egui::vec2(392.0, 271.0), egui::vec2(450.0, 280.0)] {
-            let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-            app.ui.language = "ar".into();
-            app.run("app.newDocumentDialog", json!({})).unwrap();
-            let fields = [("height", "66p1"), ("gutter", "1p2"), ("marginBottom", "3p3"), ("marginOutside", "3p4")];
-            for (field, value) in fields {
-                app.ui.dialog.as_mut().unwrap().fields.insert(field.into(), json!(value));
-            }
-            let ctx = dialog_context("ar");
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            for _ in 0..3 {
-                dialog_frame(&mut app, &ctx, screen, vec![]);
-            }
-            let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-            for (_, value) in fields {
-                visible_label(&labels, screen, value);
-            }
-            let body = visible_label(&labels, screen, "66p1").center();
-            for x in [-600.0, 600.0] {
-                scroll_dialog(&mut app, &ctx, screen, body, egui::vec2(x, 0.0));
-                let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-                for (_, value) in fields {
-                    visible_label(&labels, screen, value);
-                }
-            }
-            let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-            click_dialog(&mut app, &ctx, screen, visible_label(&labels, screen, "66p1").center());
-            dialog_frame(
-                &mut app,
-                &ctx,
-                screen,
-                vec![
-                    egui::Event::Key {
-                        key: egui::Key::A,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
-                    },
-                    egui::Event::Text("88p8".into()),
-                ],
-            );
-            assert_eq!(app.ui.dialog.as_ref().unwrap().s("height"), "88p8", "leftmost numeric field accepts edits");
-            scroll_dialog(&mut app, &ctx, screen, body, egui::vec2(0.0, -600.0));
-            let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-            let label = crate::i18n::tr("ar", "Primary Text Frame");
-            click_dialog(&mut app, &ctx, screen, visible_label(&labels, screen, label).center());
-            assert!(app.ui.dialog.as_ref().unwrap().b("primaryTextFrame"), "leftmost checkbox remains clickable after scrolling");
-        }
-    }
-
-    #[test]
-    fn resized_dialogs_cancel_and_reopen_without_applying_edits() {
-        for (command, title, field) in [("app.preferences", "Preferences", "recoveryMinutes"), ("app.newDocumentDialog", "New Document", "pages")] {
-            let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-            app.run(command, json!({})).unwrap();
-            let original = app.ui.dialog.as_ref().unwrap().fields[field].clone();
-            app.ui.dialog.as_mut().unwrap().fields.insert(field.into(), json!(42));
-            let ctx = dialog_context("en");
-            for size in [egui::vec2(1178.0, 814.0), egui::vec2(392.0, 271.0), egui::vec2(589.0, 407.0)] {
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-                for _ in 0..3 {
-                    dialog_frame(&mut app, &ctx, screen, vec![]);
-                }
-                let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-                for expected in [title, "OK", "Cancel"] {
-                    visible_label(&labels, screen, expected);
-                }
-            }
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(589.0, 407.0));
-            let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-            click_dialog(&mut app, &ctx, screen, visible_label(&labels, screen, "Cancel").center());
-            assert!(app.ui.dialog.is_none());
-            assert!(app.session.active().is_none(), "cancelling must not create a document");
-            app.run(command, json!({})).unwrap();
-            assert_eq!(app.ui.dialog.as_ref().unwrap().fields[field], original, "cancelled edits must not survive reopening");
-            for _ in 0..3 {
-                dialog_frame(&mut app, &ctx, screen, vec![]);
-            }
-            let labels = dialog_frame(&mut app, &ctx, screen, vec![]);
-            visible_label(&labels, screen, title);
-            dialog_frame(
-                &mut app,
-                &ctx,
-                screen,
-                vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
-            );
-            assert!(app.ui.dialog.is_none(), "Escape must also close the reopened dialog");
-        }
-    }
-
-    fn draw(app: &mut DesignApp, ctx: &egui::Context) {
-        let input =
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
-        let mut out = ctx.run_ui(input, |ui| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        });
-        out.textures_delta.clear();
-    }
-
-    /// A paragraph styled "Ruled Child", whose Rule Below comes from its parent "Ruled".
-    fn ruled_paragraph() -> (DesignApp, Value) {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({})).unwrap();
-        let rule = json!({"on": true, "weight": 3.0, "color": "[Black]", "tint": 0.5, "columnWidth": false, "offset": 4.0, "leftIndent": 6.0, "rightIndent": 2.0});
-        app.run("style.paragraph.create", json!({"name": "Ruled", "para": {"ruleBelow": rule}})).unwrap();
-        app.run("style.paragraph.create", json!({"name": "Ruled Child", "basedOn": "Ruled"})).unwrap();
-        let r = app.run("frame.create", json!({"rect": [72, 72, 300, 400], "content": "text", "text": "One"})).unwrap();
-        app.run("text.select", json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
-        app.run("style.paragraph.apply", json!({"name": "Ruled Child"})).unwrap();
-        (app, rule)
-    }
-
-    fn undo_steps(app: &DesignApp) -> usize {
-        app.session.doc().map_or(0, |st| st.history.undo.len())
-    }
-
-    #[test]
-    fn paragraph_rules_dialog_shows_the_rule_and_applies_one_field() {
-        let (mut app, rule) = ruled_paragraph();
-        let ctx = egui::Context::default();
-        app.run("app.paragraphRulesDialog", json!({"rule": "ruleBelow"})).unwrap();
-        draw(&mut app, &ctx);
-        let d = app.ui.dialog.clone().unwrap();
-        assert_eq!(d.id, "paragraphRules");
-        let current = d.fields["current"].clone();
-        assert_eq!(shown_rule(&d, "", "ruleBelow", &current), rule, "the inherited rule");
-        assert_eq!(shown_rule(&d, "", "ruleAbove", &current)["on"], false);
-        // Pick a colour, as the Color menu does.
-        app.ui.dialog.as_mut().unwrap().fields.insert("ruleBelow.color".into(), json!("[Registration]"));
-        draw(&mut app, &ctx);
-        let before = undo_steps(&app);
-        confirm(&mut app).unwrap();
-        assert_eq!(undo_steps(&app), before + 1, "one undo step");
-        let mut want = rule.clone();
-        want["color"] = json!("[Registration]");
-        assert_eq!(app.run("type.selectionAttrs", json!({})).unwrap()["para"]["ruleBelow"], want);
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(app.run("type.selectionAttrs", json!({})).unwrap()["para"]["ruleBelow"], rule);
-    }
-
-    #[test]
-    fn paragraph_style_options_edit_one_rule_field() {
-        let (mut app, rule) = ruled_paragraph();
-        let ctx = egui::Context::default();
-        app.ui.dialog = Some(Dialog::new("paragraphStyleOptions", json!({"name": "Ruled Child", "section": "rules", "rule": "ruleBelow"})));
-        draw(&mut app, &ctx);
-        let resolved = |app: &DesignApp| serde_json::to_value(app.session.doc().unwrap().doc.styles.resolve_para_style("Ruled Child").0).unwrap();
-        let d = app.ui.dialog.clone().unwrap();
-        assert_eq!(shown_rule(&d, "p.", "ruleBelow", &resolved(&app)), rule, "inherited from the parent style");
-        app.ui.dialog.as_mut().unwrap().fields.insert("p.ruleBelow.weight".into(), json!(1.5));
-        draw(&mut app, &ctx);
-        let before = undo_steps(&app);
-        confirm(&mut app).unwrap();
-        assert_eq!(undo_steps(&app), before + 1, "one undo step");
-        let mut want = rule.clone();
-        want["weight"] = json!(1.5);
-        assert_eq!(resolved(&app)["ruleBelow"], want);
-        assert_eq!(app.run("type.selectionAttrs", json!({})).unwrap()["para"]["ruleBelow"], want, "the paragraph follows its style");
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(resolved(&app)["ruleBelow"], rule);
-    }
-
-    fn command_app(id: &str, fields: Value) -> DesignApp {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.ui.dialog = Some(Dialog::new(&format!("cmd:{id}"), fields));
-        app
-    }
-
-    #[test]
-    fn generic_new_document_preserves_typed_values_and_text_entry() {
-        for pages in [json!(2), json!(" 2 ")] {
-            let mut app = command_app(
-                "file.new",
-                json!({
-                    "preset": "A4", "pages": pages, "facingPages": false, "gutter": 0,
-                    "margins": {"top": 10, "bottom": 20, "inside": 30, "outside": 40},
-                    "title": "  ", "status": "internal", "primaryTextFrame": true
-                }),
-            );
-            confirm(&mut app).unwrap();
-            let doc = &app.session.active().unwrap().doc;
-            assert_eq!(doc.page_count(), 2);
-            assert!(!doc.settings.facing_pages);
-            assert!(doc.title.starts_with("Untitled-"));
-            for page in doc.spreads.iter().flat_map(|s| &s.pages) {
-                assert!((page.width - 595.2755905511812).abs() < 0.01);
-                assert!((page.height - 841.8897637795277).abs() < 0.01);
-                assert_eq!(page.columns.gutter, 0.0);
-                assert_eq!(page.margins.top, 10.0);
-                assert_eq!(page.margins.outside, 40.0);
-            }
-            assert!(doc.spreads.iter().all(|s| s.items.is_empty()), "undocumented fields stay excluded");
-            assert!(app.ui.dialog.is_none());
-        }
-    }
-
-    #[test]
-    fn generic_command_preserves_array_geometry() {
-        let mut app = command_app("file.new", json!({}));
-        confirm(&mut app).unwrap();
-        app.ui.dialog = Some(Dialog::new("cmd:frame.create", json!({"rect": [10, 20, 110, 220]})));
-        confirm(&mut app).unwrap();
-        let doc = &app.session.active().unwrap().doc;
-        let item = doc.spreads.iter().flat_map(|s| &s.items).next().unwrap();
-        assert_eq!(item.bounds(), designcraft_geom::Rect::new(10.0, 20.0, 110.0, 220.0));
-    }
-
-    #[test]
-    fn generic_explicit_null_uses_the_commands_existing_semantics() {
-        // file.new accepts null width by using the selected preset's width.
-        for width in [Value::Null, json!("null")] {
-            let mut app = command_app("file.new", json!({"preset": "A4", "width": width, "title": "  Sample layout  "}));
-            confirm(&mut app).unwrap();
-            let doc = &app.session.active().unwrap().doc;
-            assert_eq!(doc.title, "Sample layout");
-            assert!((doc.settings.page_width - 595.2755905511812).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn generic_invalid_number_retains_dialog_without_creating_document() {
-        let mut app = command_app("file.new", json!({"width": 0}));
-        assert!(confirm(&mut app).is_err());
-        assert!(app.session.active().is_none());
-        let dialog = app.ui.dialog.as_ref().unwrap();
-        assert_eq!(dialog.fields["width"], 0);
-        assert!(dialog.fields["status"].as_str().unwrap().contains("page size out of range"));
-    }
-
-    #[test]
-    fn text_frame_options_change_only_what_was_edited() {
-        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({})).unwrap();
-        let r = app.run("frame.create", json!({"rect": [36, 36, 336, 236], "content": "text", "text": "Hello"})).unwrap();
-        let id = designcraft_doc::ItemId(r["id"].as_u64().unwrap());
-        app.run("object.textFrameOptions", json!({"ids": [id.0], "columns": 2, "inset": [1, 2, 3, 4]})).unwrap();
-        let opts = |app: &DesignApp| app.session.doc().unwrap().doc.item(id).unwrap().text_frame().unwrap().options.clone();
-        let before = opts(&app);
-        let open = |app: &mut DesignApp, fields: &[(&str, Value)]| {
-            app.ui.dialog = Some(Dialog::new("textFrameOptions", json!({})));
-            let mut d = app.ui.dialog.take().unwrap();
-            seed_text_frame_options(app, &mut d);
-            for (k, v) in fields {
-                d.fields.insert((*k).into(), v.clone());
-            }
-            app.ui.dialog = Some(d);
-            confirm(app)
-        };
-        // OK without edits changes nothing (no undo step either).
-        assert_eq!(open(&mut app, &[]).unwrap(), Value::Null);
-        assert_eq!(opts(&app), before);
-        // The rule's weight is in points; unequal insets the user didn't touch stay.
-        open(&mut app, &[("columnRule", json!(true)), ("columnRuleWeight", json!("6"))]).unwrap();
-        let o = opts(&app);
-        assert!(o.column_rule && o.column_rule_weight == 6.0, "{o:?}");
-        assert_eq!((o.inset, o.columns, o.gutter), (before.inset, before.columns, before.gutter));
-        // One of the rule's insets edited: the other rule settings stay.
-        open(&mut app, &[("columnRuleBottomInset", json!("0p9")), ("columnRuleTint", json!("40"))]).unwrap();
-        let o = opts(&app);
-        assert_eq!((o.column_rule_bottom_inset, o.column_rule_top_inset, o.column_rule_offset, o.column_rule_weight), (9.0, 0.0, 0.0, 6.0));
-        assert!((o.column_rule_tint - 0.4).abs() < 1e-6 && o.column_rule);
-        // One inset side edited: the others keep their values.
-        open(&mut app, &[("insetLeft", json!("1p0"))]).unwrap();
-        assert_eq!(opts(&app).inset, [1.0, 12.0, 3.0, 4.0]);
-        // An unknown swatch is an error and the dialog stays open.
-        let e = open(&mut app, &[("columnRuleColor", json!("Mauve"))]).unwrap_err();
-        assert!(e.contains("Mauve") && app.ui.dialog.is_some(), "{e}");
-        assert_eq!(opts(&app).column_rule_color, designcraft_color::swatch::BLACK);
-        // Each OK is one undo step.
-        for _ in 0..3 {
-            app.run("edit.undo", json!({})).unwrap();
-        }
-        assert_eq!(opts(&app), before);
-    }
-
-    #[test]
-    fn parses_command_params() {
-        let f = command_fields("{name, type: custom|lastPageNumber|chapterNumber, text?, rule?: {on, weight}, flag?: bool} — creates");
-        let keys: Vec<&str> = f.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["name", "type", "text", "rule", "flag"]);
-        assert_eq!(f[1].choices, ["custom", "lastPageNumber", "chapterNumber"]);
-        assert!(!f[0].optional && f[2].optional);
-        assert!(f[4].boolean);
-        assert!(command_fields("{}").is_empty());
-        assert!(command_fields("no params").is_empty());
-        // A parenthetical after the key describes the value.
-        let f = command_fields("{angle (degrees, CCW), ids?}");
-        let keys: Vec<&str> = f.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["angle", "ids"]);
-        assert!(!f[0].optional && f[1].optional);
-        assert_eq!(f[0].hint, "degrees, CCW");
-        let f = command_fields("{scaleX? (%), ref?: 0..8, ids?: parent items (default: all)}");
-        let keys: Vec<&str> = f.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["scaleX", "ref", "ids"]);
-        assert!(f.iter().all(|f| f.optional));
-        assert_eq!(f[0].hint, "%");
-        assert_eq!(f[2].hint, "parent items (default: all)");
-        // Every command with a "…" label parses without panicking.
-        for c in designcraft_engine::command_specs() {
-            let _ = command_fields(c.params);
-        }
-    }
-
-    #[test]
-    fn pdf_export_defaults() {
-        let d = Dialog::new("pdfExport", json!({}));
-        let keys: Vec<&str> = d.fields.iter().map(|(k, _)| k.as_str()).collect();
-        // serde_json::Map keeps keys sorted.
-        let expected = [
-            "bleed",
-            "compressImages",
-            "flatten",
-            "marksBleed",
-            "marksCrop",
-            "marksOffset",
-            "marksPageInfo",
-            "marksWeight",
-            "preset",
-            "spreads",
-            "standard",
-            "tagged",
-        ];
-        assert_eq!(keys, expected);
-        assert_eq!(d.fields["preset"].as_str(), Some("Desktop Printing"));
-        assert_eq!(d.fields["standard"].as_str(), Some("none"));
-        assert_eq!(d.fields["compressImages"].as_bool(), Some(false));
-        assert_eq!(d.fields["flatten"].as_str(), Some(""));
-        assert_eq!(d.fields["spreads"].as_bool(), Some(false));
-        assert_eq!(d.fields["bleed"].as_bool(), Some(true));
-        assert_eq!(d.fields["marksCrop"].as_bool(), Some(false));
-        assert_eq!(d.fields["marksBleed"].as_bool(), Some(false));
-        assert_eq!(d.fields["marksPageInfo"].as_bool(), Some(false));
-        assert_eq!(d.fields["marksWeight"].as_str(), Some("0.25"));
-        assert_eq!(d.fields["marksOffset"].as_str(), Some("6"));
-        assert_eq!(d.fields["tagged"].as_bool(), Some(true));
-    }
-
-    #[test]
-    fn pdf_export_override_keeps_override() {
-        let d = Dialog::new("pdfExport", json!({"bleed": false}));
-        assert_eq!(d.fields["bleed"].as_bool(), Some(false));
-        assert_eq!(d.fields["preset"].as_str(), Some("Desktop Printing"));
-        assert_eq!(d.fields["tagged"].as_bool(), Some(true));
-    }
-
-    #[test]
-    fn pdf_export_preset_high_quality_print_keeps_flatten() {
-        let mut d = Dialog::new("pdfExport", json!({}));
-        d.fields.insert("flatten".into(), json!("medium"));
-        apply_pdf_preset(&mut d, "Desktop Printing");
-        assert_eq!(d.s("standard"), "none");
-        assert!(!d.b("compressImages"));
-        assert!(!d.b("marksCrop"));
-        assert!(!d.b("marksBleed"));
-        assert!(!d.b("marksPageInfo"));
-        assert_eq!(d.s("flatten"), "medium", "a leave-unchanged preset must not touch flatten");
-    }
-
-    #[test]
-    fn pdf_export_preset_press_quality_keeps_flatten() {
-        let mut d = Dialog::new("pdfExport", json!({}));
-        d.fields.insert("flatten".into(), json!("high"));
-        apply_pdf_preset(&mut d, "Commercial Printing");
-        assert_eq!(d.s("standard"), "none");
-        assert!(d.b("compressImages"));
-        assert!(d.b("marksCrop"));
-        assert!(d.b("marksBleed"));
-        assert!(!d.b("marksPageInfo"));
-        assert_eq!(d.s("flatten"), "high");
-    }
-
-    #[test]
-    fn pdf_export_preset_smallest_file_size_sets_flatten_low() {
-        let mut d = Dialog::new("pdfExport", json!({}));
-        apply_pdf_preset(&mut d, "Screen and Email");
-        assert_eq!(d.s("standard"), "none");
-        assert!(d.b("compressImages"));
-        assert!(!d.b("marksCrop"));
-        assert!(!d.b("marksBleed"));
-        assert!(!d.b("marksPageInfo"));
-        assert_eq!(d.s("flatten"), "low");
-    }
-
-    #[test]
-    fn pdf_export_preset_pdf_x4_keeps_flatten() {
-        let mut d = Dialog::new("pdfExport", json!({}));
-        d.fields.insert("flatten".into(), json!("medium"));
-        apply_pdf_preset(&mut d, "PDF/X-4");
-        assert_eq!(d.s("standard"), "x4");
-        assert!(!d.b("compressImages"));
-        assert!(d.b("marksCrop"));
-        assert!(d.b("marksBleed"));
-        assert!(!d.b("marksPageInfo"));
-        assert_eq!(d.s("flatten"), "medium");
-    }
-
-    #[test]
-    fn pdf_export_preset_pdf_a2b_keeps_flatten() {
-        let mut d = Dialog::new("pdfExport", json!({}));
-        d.fields.insert("flatten".into(), json!("low"));
-        apply_pdf_preset(&mut d, "PDF/A-2b");
-        assert_eq!(d.s("standard"), "a2b");
-        assert!(!d.b("compressImages"));
-        assert!(!d.b("marksCrop"));
-        assert!(!d.b("marksBleed"));
-        assert!(!d.b("marksPageInfo"));
-        assert_eq!(d.s("flatten"), "low");
-    }
-
-    #[test]
-    fn open_pdf_export_seeds_fields_from_settings() {
-        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.ui.pdf_export.standard = "x4".into();
-        app.ui.pdf_export.tagged = false;
-        app.ui.pdf_export.marks_crop = true;
-        app.ui.pdf_export.flatten = String::new();
-        app.ui.flattener = "medium".into();
-        open_pdf_export(&mut app);
-        let d = app.ui.dialog.as_ref().unwrap();
-        assert_eq!(d.id, "pdfExport");
-        assert_eq!(d.s("standard"), "x4");
-        assert!(!d.b("tagged"));
-        assert!(d.b("marksCrop"));
-        assert_eq!(d.s("pages"), "all");
-        assert_eq!(d.s("flatten"), "medium", "empty flatten falls back to the global flattener");
-        assert_eq!(d.s("title"), "", "no document → empty title");
-
-        // A non-empty persisted flatten is used verbatim, not the global fallback.
-        app.ui.pdf_export.flatten = "low".into();
-        app.ui.flattener = "medium".into();
-        open_pdf_export(&mut app);
-        let d = app.ui.dialog.as_ref().unwrap();
-        assert_eq!(d.s("flatten"), "low");
-    }
-
-    #[test]
-    fn pdf_export_preset_custom_changes_nothing() {
-        let mut d = Dialog::new("pdfExport", json!({}));
-        d.fields.insert("standard".into(), json!("x4"));
-        d.fields.insert("compressImages".into(), json!(true));
-        d.fields.insert("marksCrop".into(), json!(true));
-        d.fields.insert("marksBleed".into(), json!(true));
-        d.fields.insert("marksPageInfo".into(), json!(true));
-        d.fields.insert("flatten".into(), json!("high"));
-        let before = d.fields.clone();
-        apply_pdf_preset(&mut d, "Custom");
-        assert_eq!(d.fields, before);
-    }
-
-    #[test]
-    fn confirm_pdf_export_writes_file_and_persists_settings() {
-        use std::sync::{Arc, Mutex};
-        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.session.execute("file.new", &json!({})).unwrap();
-        let writes: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = writes.clone();
-        app.services.write = Some(Box::new(move |path: &str, bytes: &[u8]| {
-            sink.lock().unwrap().push((path.to_string(), bytes.to_vec()));
-            Ok(())
-        }));
-        app.services.pick_save = Some(Box::new(|_name: &str| Some("/tmp/designcraft-test.pdf".to_string())));
-
-        app.ui.dialog = Some(Dialog::new("pdfExport", json!({})));
-        {
-            let d = app.ui.dialog.as_mut().unwrap();
-            d.fields.insert("standard".into(), json!("x4"));
-            d.fields.insert("bleed".into(), json!(false));
-            d.fields.insert("marksCrop".into(), json!(true));
-            d.fields.insert("tagged".into(), json!(false));
-            d.fields.insert("title".into(), json!("Report"));
-        }
-        confirm(&mut app).unwrap();
-
-        let got = writes.lock().unwrap();
-        assert_eq!(got.len(), 1, "confirming the dialog writes exactly one file");
-        assert_eq!(got[0].0, "/tmp/designcraft-test.pdf");
-        assert!(got[0].1.starts_with(b"%PDF"), "the written bytes are a PDF");
-        drop(got);
-
-        assert_eq!(app.ui.pdf_export.standard, "x4");
-        assert!(!app.ui.pdf_export.bleed);
-        assert!(app.ui.pdf_export.marks_crop);
-        assert!(!app.ui.pdf_export.tagged);
-    }
-
-    #[test]
-    fn confirm_pdf_export_cancelled_save_writes_nothing() {
-        use std::sync::{Arc, Mutex};
-        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.session.execute("file.new", &json!({})).unwrap();
-        let writes: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = writes.clone();
-        app.services.write = Some(Box::new(move |path: &str, bytes: &[u8]| {
-            sink.lock().unwrap().push((path.to_string(), bytes.to_vec()));
-            Ok(())
-        }));
-        app.services.pick_save = Some(Box::new(|_name: &str| None));
-
-        app.ui.dialog = Some(Dialog::new("pdfExport", json!({})));
-        let r = confirm(&mut app).unwrap();
-        assert_eq!(r, Value::Null);
-        assert!(writes.lock().unwrap().is_empty(), "cancelling the save picker must not write");
-    }
-
-    use designcraft_doc::{CharAttrs, CharacterStyle};
-
-    /// A document with character styles Base (bold) and Emphasis (italic) on the first two letters.
-    fn styled_app() -> DesignApp {
-        let mut app = DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({})).unwrap();
-        app.run("style.character.create", json!({"name": "Base", "chars": {"fontStyle": "Bold"}})).unwrap();
-        app.run("style.character.create", json!({"name": "Emphasis", "chars": {"fontStyle": "Italic"}})).unwrap();
-        let r = app.run("frame.create", json!({"rect": [72, 72, 300, 200], "content": "text", "text": "Hi there"})).unwrap();
-        app.run("text.select", json!({"story": r["story"], "anchor": 0, "focus": 2})).unwrap();
-        app.run("style.character.apply", json!({"name": "Emphasis"})).unwrap();
-        app
-    }
-
-    /// One control-channel request, as the control port or MCP would send it.
-    fn ctl(app: &mut DesignApp, method: &str, params: Value) -> Value {
-        let (req, _reply) = crate::control::ControlRequest::new(method, params);
-        match crate::control::handle(app, &egui::Context::default(), &req) {
-            crate::control::Outcome::Done(v) => v,
-            crate::control::Outcome::Screenshot { .. } => Value::Null,
-        }
-    }
-
-    fn char_style(app: &DesignApp, name: &str) -> Option<CharacterStyle> {
-        app.session.active().and_then(|st| st.doc.styles.char_style(name).cloned())
-    }
-
-    #[test]
-    fn character_style_options_set_exactly_the_edited_attributes() {
-        let mut app = styled_app();
-        assert_eq!(ctl(&mut app, "ui.dialog.open", json!({"id": "characterStyleOptions", "fields": {"name": "Emphasis"}}))["ok"], true);
-        ctl(&mut app, "ui.dialog.set", json!({"field": "c.size", "value": 14}));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "c.fill", "value": "[Paper]"}));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "basedOn", "value": "Base"}));
-        assert_eq!(ctl(&mut app, "ui.dialog.confirm", json!({}))["ok"], true);
-        assert!(app.ui.dialog.is_none());
-        let st = char_style(&app, "Emphasis").unwrap();
-        assert_eq!(st.based_on.as_deref(), Some("Base"));
-        assert_eq!(st.chars, CharAttrs { font_style: Some("Italic".into()), size: Some(14.0), fill: Some("[Paper]".into()), ..Default::default() });
-    }
-
-    #[test]
-    fn character_style_options_unset_cleared_fields_and_rename_every_use() {
-        let mut app = styled_app();
-        ctl(&mut app, "ui.dialog.open", json!({"id": "characterStyleOptions", "fields": {"name": "Emphasis"}}));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "c.fontStyle", "value": null}));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "rename", "value": "Strong"}));
-        assert_eq!(ctl(&mut app, "ui.dialog.confirm", json!({}))["ok"], true);
-        assert!(char_style(&app, "Emphasis").is_none());
-        assert!(char_style(&app, "Strong").unwrap().chars.is_empty());
-        let st = app.session.active().unwrap();
-        let story = st.doc.stories.values().next().unwrap();
-        assert!(story.chars.iter().any(|r| r.format.style == "Strong"));
-        // A taken name keeps the dialog open with the reason.
-        ctl(&mut app, "ui.dialog.open", json!({"id": "characterStyleOptions", "fields": {"name": "Strong"}}));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "rename", "value": "Base"}));
-        assert_eq!(ctl(&mut app, "ui.dialog.confirm", json!({}))["ok"], false);
-        assert!(app.ui.dialog.as_ref().is_some_and(|d| !d.s("status").is_empty()));
-        assert!(char_style(&app, "Strong").is_some());
-    }
-
-    #[test]
-    fn new_character_style_opens_its_options_and_creates_the_style() {
-        let mut app = styled_app();
-        crate::menus::activate(&mut app, "style.character.create", &Value::Null);
-        let d = app.ui.dialog.clone().unwrap();
-        assert_eq!((d.id.as_str(), d.b("new"), d.s("rename").as_str()), ("characterStyleOptions", true, "Character Style 1"));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "c.size", "value": 9}));
-        assert_eq!(ctl(&mut app, "ui.dialog.confirm", json!({}))["ok"], true);
-        let st = char_style(&app, "Character Style 1").unwrap();
-        assert_eq!((st.based_on, st.chars), (None, CharAttrs { size: Some(9.0), ..Default::default() }));
-        crate::menus::activate(&mut app, "style.character.create", &Value::Null);
-        assert_eq!(app.ui.dialog.as_ref().unwrap().s("rename"), "Character Style 2");
-    }
-
-    #[test]
-    fn new_paragraph_style_opens_its_options_and_creates_the_style() {
-        let mut app = styled_app();
-        crate::menus::activate(&mut app, "style.paragraph.create", &Value::Null);
-        let d = app.ui.dialog.clone().unwrap();
-        assert_eq!((d.id.as_str(), d.b("new"), d.s("rename").as_str()), ("paragraphStyleOptions", true, "Paragraph Style 1"));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "c.size", "value": 20}));
-        ctl(&mut app, "ui.dialog.set", json!({"field": "basedOn", "value": designcraft_doc::BASIC_PARAGRAPH}));
-        assert_eq!(ctl(&mut app, "ui.dialog.confirm", json!({}))["ok"], true);
-        let st = app.session.active().unwrap().doc.styles.para("Paragraph Style 1").cloned().unwrap();
-        assert_eq!(st.based_on.as_deref(), Some(designcraft_doc::BASIC_PARAGRAPH));
-        assert_eq!(st.chars, CharAttrs { size: Some(20.0), ..Default::default() });
-    }
-
-    #[test]
-    fn style_rows_open_their_options_except_none() {
-        let mut app = styled_app();
-        open_style_options(&mut app, false, "Emphasis");
-        let d = app.ui.dialog.take().unwrap();
-        assert_eq!((d.id.as_str(), d.s("name").as_str()), ("characterStyleOptions", "Emphasis"));
-        open_style_options(&mut app, false, designcraft_doc::NO_CHAR_STYLE);
-        assert!(app.ui.dialog.is_none());
-        open_style_options(&mut app, true, designcraft_doc::BASIC_PARAGRAPH);
-        assert_eq!(app.ui.dialog.take().unwrap().id, "paragraphStyleOptions");
-    }
-
-    #[test]
-    fn style_options_sections_draw() {
-        let mut app = styled_app();
-        let ctx = egui::Context::default();
-        let frame = |app: &mut DesignApp| {
-            for _ in 0..2 {
-                let raw = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
-                    max_texture_side: Some(8192),
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(raw, |ui| {
-                    app.logic(&ui.ctx().clone());
-                    app.ui(ui);
-                });
-                out.textures_delta.clear();
-            }
-        };
-        for lang in ["", "ar"] {
-            app.run("app.language", json!({"lang": lang})).unwrap();
-            for fields in [json!({"name": "Emphasis"}), json!({"new": true}), json!({"name": "Emphasis", "c.size": null, "c.underline": false})] {
-                for section in ["general", "chars", "advanced", "color", "openType", "underline", "strikethrough"] {
-                    let mut f = fields.clone();
-                    f["section"] = json!(section);
-                    app.ui.dialog = Some(Dialog::new("characterStyleOptions", f));
-                    frame(&mut app);
-                    assert!(app.ui.dialog.is_some(), "{section} stays open");
-                }
-            }
-            for section in ["general", "chars", "color"] {
-                app.ui.dialog = Some(Dialog::new("paragraphStyleOptions", json!({"new": true, "section": section})));
-                frame(&mut app);
-            }
-        }
-    }
-
-    #[test]
-    fn shortcut_recorder_waits_for_the_key_after_its_modifiers() {
-        let mut app = crate::DesignApp::new(designcraft_engine::Session::new(), crate::Services::default());
-        let mut d = Dialog::new("keyboardShortcuts", json!({"query": "", "recording": "app.palette"}));
-        let ctx = egui::Context::default();
-        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-        // Holding Ctrl reports Ctrl itself as a key press, then Ctrl+K arrives.
-        for event in [key(egui::Key::ControlLeft, egui::Modifiers::COMMAND), key(egui::Key::K, egui::Modifiers::COMMAND)] {
-            let input = egui::RawInput { events: vec![event], ..Default::default() };
-            ctx.run_ui(input, |ui| keyboard_shortcuts(&mut app, ui, &mut d)).textures_delta.clear();
-        }
-        assert_eq!(crate::menus::shortcut_of(&app, "app.palette").as_deref(), Some("Cmd+K"));
-        assert_eq!(d.s("recording"), "", "recording ends with the recorded shortcut");
-    }
+fn store_picked(d: &mut Dialog, p: &Picked) {
+    d.fields.insert("edited".into(), json!(true));
+    d.fields.insert("rgb".into(), json!(p.rgb.map(|x| x * 255.0)));
+    d.fields.insert(
+        "cmyk".into(),
+        json!(
+            designcraft_color::Color::Rgb { r: p.rgb[0], g: p.rgb[1], b: p.rgb[2] }
+                .to_cmyk_managed(designcraft_color::cms::active_settings().intent)
+                .map(|x| x * 100.0)
+        ),
+    );
+    d.fields.insert("hex".into(), json!(p.hex()));
+    d.fields.insert("_hsb".into(), json!(p.hsb));
+    d.fields.insert("_lab".into(), json!(p.lab));
 }
