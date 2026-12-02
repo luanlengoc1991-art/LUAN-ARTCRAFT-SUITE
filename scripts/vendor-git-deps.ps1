@@ -56,11 +56,26 @@ foreach ($id in $Apps) {
   $tmp = Join-Path $Temp $a.id
   Write-Section "$($a.name): cargo vendor"
   if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+  $configBackup = "$configPath.vendoring-tmp"
+  $hidConfig = $false
+  if (Test-Path $configPath) {
+    Move-Item -Force $configPath $configBackup
+    $hidConfig = $true
+  }
+  $errLog = Join-Path $Temp "$($a.id).vendor.err"
   Push-Location $dir
   try {
-    $out = & cmd /d /c "cargo vendor --locked --versioned-dirs `"$tmp`" 2>NUL"
-    if ($LASTEXITCODE -ne 0) { throw "cargo vendor failed for $($a.id) (exit $LASTEXITCODE)" }
-  } finally { Pop-Location }
+    $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+    $out = & cmd /d /c "cargo vendor --locked --versioned-dirs `"$tmp`" 2>`"$errLog`""
+    if ($LASTEXITCODE -ne 0) {
+      if (Test-Path $errLog) { Get-Content $errLog | Write-Host -ForegroundColor Red }
+      throw "cargo vendor failed for $($a.id) (exit $LASTEXITCODE)"
+    }
+  } finally {
+    Pop-Location
+    if ($hidConfig -and (Test-Path $configBackup)) { Move-Item -Force $configBackup $configPath }
+    if (Test-Path $errLog) { Remove-Item -Force $errLog -ErrorAction SilentlyContinue }
+  }
 
   # git sources from cargo vendor's printed config
   $gitSources = @()
