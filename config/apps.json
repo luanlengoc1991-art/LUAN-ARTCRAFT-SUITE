@@ -325,7 +325,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/figcraft.git",
         "branch": "main",
-        "importedCommit": "833f0d2c27f0acbae5394848930ae531fc89c724",
+        "importedCommit": "a86154580f0a78cb5dab7013cee88244bd598621",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -336,7 +336,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.6.0",
+      "version": "0.19.0",
       "build": {
         "buildByDefault": false,
         "packages": [
