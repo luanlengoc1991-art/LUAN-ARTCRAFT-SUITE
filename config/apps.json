@@ -140,7 +140,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/lightcraft.git",
         "branch": "main",
-        "importedCommit": "3b4279fc2485bb51847c0071a1b3c514aa0f98f4",
+        "importedCommit": "e3e76fd0f0a07af1c6d9d2009433721724357b3c",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -150,8 +150,8 @@
         "NOTICE"
       ],
       "language": "Rust",
-      "rustVersion": "1.90",
-      "version": "0.8.0",
+      "rustVersion": "1.95",
+      "version": "0.22.0",
       "build": {
         "buildByDefault": false,
         "packages": [
