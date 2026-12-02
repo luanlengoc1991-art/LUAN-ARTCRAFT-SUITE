@@ -16,12 +16,12 @@ of in-scope menu items (75% against the documented menu tree) (see [target-app-p
 bound.
 
 <!-- SUMMARY -->
-**Weighted breadth parity: 99%** over 276 features.
+**Weighted breadth parity: 99%** over 277 features.
 
 | Priority | Features | Done | Partial | Missing | Parity |
 |---|---|---|---|---|---|
 | P0 | 102 | 100 | 2 | 0 | 99% |
-| P1 | 98 | 98 | 0 | 0 | 100% |
+| P1 | 99 | 99 | 0 | 0 | 100% |
 | P2 | 76 | 72 | 4 | 0 | 97% |
 
 | Area | Parity |
@@ -48,10 +48,12 @@ bound.
 
 Open P0 items: Vector/page formats (PDF/AI/SVG/EPS place), Export to PDF (print).
 
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 0 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 277 unknown.** The rows name no command ids yet, so none can be `yes`. A row may add a fifth `Headless` cell, `no (<reach>)` or `partial (<reach>)` with a reach of `window`, `os` or `engine-gap`; a row without one is `unknown`.
+
 ## Rows
 
-| Area | Feature | Priority | Status |
-|---|---|---|---|
+| Area | Feature | Priority | Status | Headless |
+|---|---|---|---|---|
 | Application shell & workspace | Start/Home screen | P0 | D |
 | Application shell & workspace | Multiple documents in tabs | P0 | D |
 | Application shell & workspace | New Window for same document | P1 | D |
@@ -95,6 +97,7 @@ Open P0 items: Vector/page formats (PDF/AI/SVG/EPS place), Export to PDF (print)
 | Documents, pages, spreads | Ruler guides | P0 | D |
 | Documents, pages, spreads | Guides on layers | P1 | D |
 | Documents, pages, spreads | Liquid guides | P2 | D |
+| Documents, pages, spreads | Flex Layout | P1 | D |
 | Documents, pages, spreads | Smart guides | P0 | D |
 | Documents, pages, spreads | Snap to guides / grid / baseline | P0 | D |
 | Layers | Layers panel | P0 | D |
@@ -314,7 +317,7 @@ Open P0 items: Vector/page formats (PDF/AI/SVG/EPS place), Export to PDF (print)
 | View & navigation | Screen modes | P0 | D |
 | View & navigation | Overprint preview | P1 | D |
 | View & navigation | Rulers, guides, grids toggles | P0 | D |
-| View & navigation | Show/hide frame edges, threads, hidden chars | P0 | D |
+| View & navigation | Show/hide frame edges, threads, link badge, hidden chars | P0 | D |
 | View & navigation | Structure / tag markers | P2 | D |
 | View & navigation | Display performance | P0 | D |
 | View & navigation | Navigate pages | P0 | D |
