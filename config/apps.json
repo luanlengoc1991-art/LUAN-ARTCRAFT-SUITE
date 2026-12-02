@@ -185,7 +185,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/pdfcraft.git",
         "branch": "main",
-        "importedCommit": "9931329b9fae0b05373b4dc3ac7c58541f0891a4",
+        "importedCommit": "f785466336c03f6cf00568acba8e82263fd9dfba",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -196,7 +196,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.8.0",
+      "version": "0.23.1",
       "build": {
         "buildByDefault": true,
         "packages": [
