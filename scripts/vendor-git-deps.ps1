@@ -90,6 +90,7 @@ foreach ($id in $Apps) {
   # Cargo.lock: which packages come from which git source (source = "git+URL?rev=X#commit")
   $lock = Get-Content -Raw (Join-Path $dir 'Cargo.lock')
   $pkgs = [regex]::Matches($lock, '(?ms)^\[\[package\]\]\s*\nname = "([^"]+)"\s*\nversion = "([^"]+)"\s*\nsource = "(git\+[^"#]+)#[0-9a-f]+"')
+  $unusedPatches = [regex]::Matches($lock, '(?ms)^\[\[patch\.unused\]\]\s*\nname = "([^"]+)"\s*\nversion = "([^"]+)"\s*\nsource = "(git\+[^"#]+)#[0-9a-f]+"')
   foreach ($g in $gitSources) {
     $slug = Get-Slug $g.url $g.refValue
     $g.dir = $slug
@@ -100,11 +101,32 @@ foreach ($id in $Apps) {
       if ($p.Groups[3].Value -ne $g.key) { continue }
       $crate = "$($p.Groups[1].Value)-$($p.Groups[2].Value)"
       $target = Join-Path $dest $crate
+      if ((Test-Path $target) -and (Test-Path (Join-Path $target '.unused-patch-stub'))) {
+        Remove-Item -Recurse -Force $target
+      }
       if (-not (Test-Path $target)) {
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
         Copy-Item -Recurse (Join-Path $tmp $crate) $target
       }
       $count++
+    }
+    foreach ($u in $unusedPatches) {
+      if ($u.Groups[3].Value -ne $g.key) { continue }
+      $pkgName = $u.Groups[1].Value
+      $pkgVer = $u.Groups[2].Value
+      $crate = "$pkgName-$pkgVer"
+      $target = Join-Path $dest $crate
+      if (-not (Test-Path $target)) {
+        $srcDir = Join-Path $target 'src'
+        New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        $stubToml = "[package]`nname = `"$pkgName`"`nversion = `"$pkgVer`"`nedition = `"2021`"`n"
+        [System.IO.File]::WriteAllText((Join-Path $target 'Cargo.toml'), $stubToml, $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $srcDir 'lib.rs'), "// Unused [patch.crates-io] stub for vendored directory source.`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $target '.cargo-checksum.json'), '{"files":{}}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $target '.unused-patch-stub'), "unused`n", $utf8NoBom)
+        $count++
+      }
     }
     if ($count -eq 0) { throw "no packages matched $($g.key) in $($a.id)/Cargo.lock" }
     $sources[$g.key] = $g
