@@ -4,7 +4,7 @@
 //! "THUMBNAILIMAGE Section"); DWG in the preview container (the DWG bridge's `preview`).
 
 use cadcraft_doc::{Drawing, Space};
-use cadcraft_dxf::{Tag, Value};
+use craft_dxf::{Tag, Value};
 
 /// Most pixels on the preview's longer side.
 const MAX_SIDE: u32 = 256;
