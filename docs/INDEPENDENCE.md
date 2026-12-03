@@ -11,9 +11,9 @@ hay ngừng hoạt động thì bạn vẫn làm việc bình thường.
 | Mã nguồn 13 app + trình quản lý | `LUAN-ARTCRAFT-SUITE/apps/<app>/` |
 | Thư viện git mà app ghim (craft-libs, winprint.rs, các crate filmcraft/pdfcraft, winit fork) | `LUAN-ARTCRAFT-SUITE/vendor/git/` + `.cargo/config.toml` |
 | Script build, test, đóng gói, phát hành, cài máy mới | `LUAN-ARTCRAFT-SUITE/scripts/` |
-| File cài đặt `.msi` / `.zip` của từng app | Releases của `luanlengoc1991-art/<app>` |
-| Trình quản lý ArtCraft Launcher (`.msi`) | Releases của `luanlengoc1991-art/craft-launcher` |
-| Ảnh minh họa launcher hiển thị | `luanlengoc1991-art/craft-launcher-assets` (tag `v1`) |
+| File cài đặt `.msi` / `.zip` của từng app | Releases của `LUAN-ARTCRAFT-SUITE` (tag `<app>-v<ver>`) |
+| Trình quản lý ArtCraft Launcher (`.msi` / `.exe`) | Releases của `LUAN-ARTCRAFT-SUITE` (tag `craft-launcher-v<ver>` + link cố định `craft-launcher`) |
+| Ảnh minh họa launcher hiển thị | `LUAN-ARTCRAFT-SUITE/assets/launcher-screenshots/` |
 
 Còn tải từ Internet khi build: các gói **crates.io**. Đây là kho thư viện chung của cộng đồng
 Rust, không thuộc nhà phát triển ArtCraft. Gói bị "yank" vẫn tải được theo `Cargo.lock`; crates.io
@@ -35,9 +35,9 @@ PhotoCraft và EffectCraft tải **0** repo git, chỉ tải từ crates.io.
 ## Trình quản lý (ArtCraft Launcher của bạn)
 
 `apps/craft-launcher` là launcher gốc, đã sửa để:
-- cài và cập nhật 13 app từ `luanlengoc1991-art/<app>` (Releases, file `.msi` ưu tiên, `.zip` dự phòng,
-  kiểm tra SHA-256);
-- tự cập nhật chính nó từ `luanlengoc1991-art/craft-launcher`;
+- cài và cập nhật 13 app từ 1 repo duy nhất `luanlengoc1991-art/LUAN-ARTCRAFT-SUITE` (Releases gắn tag `<app>-v<ver>`, 1 lần gọi API chung cho cả 14 app, ưu tiên `.msi`, `.zip` dự phòng, kiểm tra SHA-256);
+- tự cập nhật chính nó từ `luanlengoc1991-art/LUAN-ARTCRAFT-SUITE` (tag `craft-launcher-v<ver>`);
+- đọc ảnh minh họa trực tiếp từ `LUAN-ARTCRAFT-SUITE/assets/launcher-screenshots/`;
 - **không** gọi máy chủ `api.storyteller.ai` (feed bị tắt), chỉ hỏi GitHub;
 - link "GitHub"/"Website" trỏ về monorepo của bạn.
 
@@ -56,7 +56,7 @@ bạn sửa apps/<app>/ → git push
    → GitHub Actions "Release" (.github/workflows/release.yml), chỉ chạy cho app bị sửa:
        tính phiên bản mới (scripts/release-version.ps1: luôn cao hơn bản trước, ví dụ 0.9.0 → 0.9.1)
        đặt phiên bản vào mã (cargo xtask version set, chỉ trong lúc build, không commit)
-       build .exe + .msi bằng công cụ đóng gói gốc, tạo Release trên luanlengoc1991-art/<app>
+       build .exe + .msi bằng công cụ đóng gói gốc, tạo Release `<app>-v<ver>` trên luanlengoc1991-art/LUAN-ARTCRAFT-SUITE
    → ArtCraft Launcher trên mọi máy hỏi GitHub 20 phút/lần, tự tải và cài bản mới
        (tự cập nhật bật mặc định; tắt được trong Settings)
    → <app>-cli.exe (MCP) nằm trong cùng file .msi nên cập nhật cùng lúc, cùng đường dẫn
@@ -69,8 +69,7 @@ bạn sửa apps/<app>/ → git push
 - Một lần build trên GitHub mất khoảng 15–30 phút mỗi app (repo public nên miễn phí). Theo dõi ở
   tab **Actions** → **Release**.
 - Phát hành tay một app bất kỳ: tab Actions → Release → **Run workflow** → nhập tên app (hoặc `all`).
-- Secret `RELEASE_TOKEN` (Settings → Secrets → Actions) là token GitHub CLI của tài khoản bạn. Nếu
-  bạn đăng xuất `gh` hoặc thu hồi token, hãy tạo token mới (quyền `repo`) và cập nhật secret này.
+- Không cần secret `RELEASE_TOKEN` nữa vì mọi bản phát hành đều nằm ngay trong `LUAN-ARTCRAFT-SUITE` và dùng trực tiếp `GITHUB_TOKEN` sẵn có (`permissions: contents: write`).
 
 Phát hành từ máy cục bộ (không qua GitHub Actions) vẫn dùng được:
 

@@ -29,13 +29,14 @@ GitHub: https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE
 | GridCraft | [apps/gridcraft](apps/gridcraft) | Bảng tính | [storytold/gridcraft](https://github.com/storytold/gridcraft) |
 | **ArtCraft Launcher** | [apps/craft-launcher](apps/craft-launcher) | **Trình quản lý**: cài và cập nhật các app từ GitHub của bạn | [storytold/craft-launcher](https://github.com/storytold/craft-launcher) (đã tùy biến) |
 
-**Độc lập:** mọi thứ cần để build, phát hành và cài đặt đều nằm trên GitHub của bạn: mã nguồn,
-thư viện (`vendor/`), file cài (Releases của `luanlengoc1991-art/<app>`) và trình quản lý. Xem
-[docs/INDEPENDENCE.md](docs/INDEPENDENCE.md).
+**Độc lập & gom 1 repo duy nhất:** mọi thứ cần để build, phát hành và cài đặt đều nằm gọn trong
+repo duy nhất `luanlengoc1991-art/LUAN-ARTCRAFT-SUITE`: mã nguồn 13 app, thư viện (`vendor/`), ảnh
+minh họa (`assets/launcher-screenshots/`), file cài (Releases gắn tag `<app>-v<ver>`), ArtCraft
+Launcher, ArtCraft MCP và ArtCraft Thumbnails. Xem [docs/INDEPENDENCE.md](docs/INDEPENDENCE.md).
 
 **Tải trình quản lý (link cố định, luôn là bản mới nhất):**
-- Bộ cài: https://github.com/luanlengoc1991-art/craft-launcher/releases/latest/download/ArtCraft-Launcher-Setup.msi
-- Bản chạy ngay không cần cài: https://github.com/luanlengoc1991-art/craft-launcher/releases/latest/download/ArtCraft-Launcher.exe
+- Bộ cài: https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases/download/craft-launcher/ArtCraft-Launcher-Setup.msi
+- Bản chạy ngay không cần cài: https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases/download/craft-launcher/ArtCraft-Launcher.exe
 
 Cài trình quản lý, mở lên, rồi bấm **Install** cho app bạn cần. Sau đó app tự cập nhật mỗi khi bạn
 push thay đổi lên repo này.

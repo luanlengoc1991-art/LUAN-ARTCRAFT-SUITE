@@ -1,10 +1,8 @@
 # Push to main -> every changed app (in the default build set) is built for Windows x64 and
-# published to its release repo (luanlengoc1991-art/<id>) as a new, higher X.Y.Z version.
-# ArtCraft Launcher on each machine checks those repos every 20 minutes and installs the update
-# (auto-update is on by default); the app's CLI / MCP server is in the same MSI, so it updates too.
-#
-# Needs the repository secret RELEASE_TOKEN: a token of the owner's account with `repo` scope
-# (GITHUB_TOKEN can't create releases in other repositories).
+# published to this unified repository (luanlengoc1991-art/LUAN-ARTCRAFT-SUITE) under tag
+# `<id>-v<X.Y.Z>` (with `--latest=false` so `releases/latest` remains ArtCraft MCP's fixed link).
+# ArtCraft Launcher on each machine checks the single repo every 20 minutes (1 API call for all
+# apps) and installs updates automatically; each app's CLI / MCP server updates in the same MSI.
 name: Release
 
 on:
@@ -19,7 +17,7 @@ on:
         default: all
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   plan:
@@ -64,7 +62,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - run: git config --global core.longpaths true
       - uses: actions/checkout@v4

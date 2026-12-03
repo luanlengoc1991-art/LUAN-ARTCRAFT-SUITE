@@ -46,7 +46,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/photocraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\PhotoCraft"
     },
     {
@@ -88,7 +88,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/vectorcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\VectorCraft"
     },
     {
@@ -130,7 +130,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/filmcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\FilmCraft"
     },
     {
@@ -175,7 +175,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/lightcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\LightCraft"
     },
     {
@@ -217,7 +217,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/pdfcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\PdfCraft"
     },
     {
@@ -266,7 +266,7 @@
           "crates": "filmcraft-codecs, -media, -frame, -color, -time, -h264enc, -prores, -aac, -isobmff, -opus, -vp9, -hevc, -av1, -interchange, -project, -geom"
         }
       ],
-      "releaseRepo": "luanlengoc1991-art/effectcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\EffectCraft"
     },
     {
@@ -315,7 +315,7 @@
           "crates": "hayro, hayro-interpret, hayro-syntax, hayro-jbig2"
         }
       ],
-      "releaseRepo": "luanlengoc1991-art/designcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\DesignCraft"
     },
     {
@@ -357,7 +357,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/figcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\FigCraft"
     },
     {
@@ -399,7 +399,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/wordcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\WordCraft"
     },
     {
@@ -441,7 +441,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/soundcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\SoundCraft"
     },
     {
@@ -483,7 +483,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/deckcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\DeckCraft"
     },
     {
@@ -525,7 +525,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/cadcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\CADCraft"
     },
     {
@@ -567,7 +567,7 @@
         "controlChannel": "TCP 127.0.0.1:<port> (JSON lines), bridged by mcp --connect/--bridge/--attach"
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/gridcraft",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
       "installFolder": "%ProgramFiles%\\GridCraft"
     },
     {
@@ -607,8 +607,8 @@
         "controlChannel": null
       },
       "dependsOnApps": [],
-      "releaseRepo": "luanlengoc1991-art/craft-launcher",
-      "customized": "Installs/updates apps from luanlengoc1991-art release repos; vendor feed disabled",
+      "releaseRepo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE",
+      "customized": "Installs/updates all apps and itself from luanlengoc1991-art/LUAN-ARTCRAFT-SUITE; vendor feed disabled",
       "installFolder": "%LOCALAPPDATA% (per-user)"
     }
   ]

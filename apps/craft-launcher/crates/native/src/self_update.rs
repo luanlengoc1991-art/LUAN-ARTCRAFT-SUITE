@@ -91,7 +91,8 @@ pub fn announce_update_once(paths: &Paths) -> Option<String> {
     let text = std::fs::read_to_string(marker(paths)).ok()?;
     let tag = text.lines().next()?.trim().to_string();
     let current = current_version()?;
-    if version::parse(tag.trim_start_matches('v')).as_ref() != Some(&current) {
+    let parsed = artcraft_launcher_core::release::version_from_tag(&tag, LAUNCHER.tag_prefix).or_else(|| version::parse(&tag));
+    if parsed.as_ref() != Some(&current) {
         return None;
     }
     let announced = paths.data.join("self-update-announced.txt");

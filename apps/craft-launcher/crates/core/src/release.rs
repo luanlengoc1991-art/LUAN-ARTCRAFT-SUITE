@@ -65,33 +65,69 @@ pub fn download_prefix(repo: &str) -> String {
     format!("https://github.com/{repo}/releases/download/")
 }
 
+/// Parses a version from a tag, requiring `tag_prefix` when non-empty (e.g. `"photocraft-v"` in a
+/// shared monorepo). When `tag_prefix` is empty, parses `v<ver>` or `<ver>` directly.
+pub fn version_from_tag(tag: &str, tag_prefix: &str) -> Option<Version> {
+    if tag_prefix.is_empty() {
+        version::parse(tag)
+    } else {
+        tag.strip_prefix(tag_prefix).and_then(version::parse)
+    }
+}
+
 /// Reads `GET /repos/<repo>/releases/latest` (or one element of `/releases`).
 pub fn parse_github_release(json: &str, repo: &str) -> Result<Release, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("unreadable answer from GitHub ({e})"))?;
     release_from_value(&v, repo)
 }
 
-/// Reads `GET /repos/<repo>/releases` and returns the newest stable (or any, with
-/// `allow_prerelease`) published release.
-pub fn parse_github_release_list(json: &str, repo: &str, allow_prerelease: bool) -> Result<Option<Release>, String> {
+/// Reads `GET /repos/<repo>/releases` and returns every non-draft published release, together with
+/// the raw JSON array length (so callers know when pagination may continue).
+pub fn parse_github_release_list_all(json: &str, repo: &str) -> Result<(Vec<Release>, usize), String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("unreadable answer from GitHub ({e})"))?;
     let list = v.as_array().ok_or("unexpected answer from GitHub")?;
-    let mut best: Option<Release> = None;
+    let mut out = Vec::new();
     for item in list {
         if item["draft"].as_bool().unwrap_or(false) {
             continue;
         }
-        let Ok(r) = release_from_value(item, repo) else { continue };
-        let Some(ver) = r.version.as_ref() else { continue };
-        if !allow_prerelease && (r.prerelease || !version::is_stable(ver)) {
-            continue;
-        }
-        let newer = best.as_ref().and_then(|b| b.version.as_ref()).is_none_or(|b| version::is_newer(ver, b));
-        if newer {
-            best = Some(r);
+        if let Ok(r) = release_from_value(item, repo) {
+            out.push(r);
         }
     }
-    Ok(best)
+    Ok((out, list.len()))
+}
+
+/// Picks the newest stable (or any, with `allow_prerelease`) release in `releases` whose tag
+/// matches `tag_prefix`. Sets `version` on the returned release from `version_from_tag`.
+pub fn pick_release_for_prefix(releases: &[Release], tag_prefix: &str, allow_prerelease: bool) -> Option<Release> {
+    let mut best: Option<Release> = None;
+    for r in releases {
+        let Some(ver) = version_from_tag(&r.tag, tag_prefix) else { continue };
+        if !allow_prerelease && (r.prerelease || !version::is_stable(&ver)) {
+            continue;
+        }
+        let newer = best.as_ref().and_then(|b| b.version.as_ref()).is_none_or(|b| version::is_newer(&ver, b));
+        if newer {
+            let mut picked = r.clone();
+            picked.version = Some(ver);
+            best = Some(picked);
+        }
+    }
+    best
+}
+
+/// Reads `GET /repos/<repo>/releases` and returns the newest stable (or any, with
+/// `allow_prerelease`) published release matching `tag_prefix`.
+pub fn parse_github_release_list_for_prefix(json: &str, repo: &str, tag_prefix: &str, allow_prerelease: bool) -> Result<Option<Release>, String> {
+    let (all, _) = parse_github_release_list_all(json, repo)?;
+    Ok(pick_release_for_prefix(&all, tag_prefix, allow_prerelease))
+}
+
+/// Reads `GET /repos/<repo>/releases` and returns the newest stable (or any, with
+/// `allow_prerelease`) published release.
+pub fn parse_github_release_list(json: &str, repo: &str, allow_prerelease: bool) -> Result<Option<Release>, String> {
+    parse_github_release_list_for_prefix(json, repo, "", allow_prerelease)
 }
 
 fn release_from_value(v: &serde_json::Value, repo: &str) -> Result<Release, String> {
@@ -131,8 +167,13 @@ fn release_from_value(v: &serde_json::Value, repo: &str) -> Result<Release, Stri
 }
 
 /// A release known only from its tag and `SHA256SUMS.txt` (the quota-free route: the
-/// `releases/latest` redirect names the tag, and the sums list every file).
+/// `releases/latest` redirect or `releases.atom` names the tag, and the sums list every file).
 pub fn release_from_sums(repo: &str, tag: &str, sums: &[(String, String)]) -> Release {
+    release_from_sums_with_prefix(repo, tag, "", sums)
+}
+
+/// Like [`release_from_sums`], parsing `version` after stripping `tag_prefix` when non-empty.
+pub fn release_from_sums_with_prefix(repo: &str, tag: &str, tag_prefix: &str, sums: &[(String, String)]) -> Release {
     let prefix = download_prefix(repo);
     let mut assets: Vec<Asset> = sums
         .iter()
@@ -141,7 +182,7 @@ pub fn release_from_sums(repo: &str, tag: &str, sums: &[(String, String)]) -> Re
     assets.push(Asset { name: "SHA256SUMS.txt".into(), size: 0, url: format!("{prefix}{tag}/SHA256SUMS.txt"), sha256: None });
     Release {
         tag: tag.to_string(),
-        version: version::parse(tag),
+        version: version_from_tag(tag, tag_prefix),
         name: tag.to_string(),
         published_at: None,
         html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
@@ -155,6 +196,28 @@ pub fn release_from_sums(repo: &str, tag: &str, sums: &[(String, String)]) -> Re
 pub fn tag_from_redirect(location: &str, repo: &str) -> Option<String> {
     let rest = location.strip_prefix(&format!("https://github.com/{repo}/releases/tag/"))?;
     (!rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))).then(|| rest.to_string())
+}
+
+/// Every release tag linked from `https://github.com/<repo>/releases.atom` (quota-free fallback
+/// for shared monorepos where `releases/latest` only names one component).
+pub fn tags_from_atom(atom: &str, repo: &str) -> Vec<String> {
+    let needle = format!("https://github.com/{repo}/releases/tag/");
+    let mut tags = Vec::new();
+    let mut rest = atom;
+    while let Some(i) = rest.find(&needle) {
+        let after = &rest[i + needle.len()..];
+        let end = after.find(['"', '\'', '<', ' ', '\t', '\r', '\n']).unwrap_or(after.len());
+        let candidate = &after[..end];
+        if !candidate.is_empty()
+            && candidate.len() <= 64
+            && candidate.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+            && !tags.iter().any(|t| t == candidate)
+        {
+            tags.push(candidate.to_string());
+        }
+        rest = &after[end..];
+    }
+    tags
 }
 
 /// Reads `sha256sum` output: `<hex>  <name>` (or `<hex> *<name>`) per line.
@@ -260,5 +323,36 @@ mod tests {
             assert!(!valid_file_name(bad), "{bad:?}");
         }
         assert!(valid_file_name("photocraft-0.5.0-linux-x86_64.AppImage"));
+    }
+
+    #[test]
+    fn prefixed_monorepo_releases_are_filtered_by_prefix() {
+        let mono = "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE";
+        let json = r#"[
+            {"tag_name":"photocraft-v0.9.6","prerelease":false,"draft":false,"assets":[]},
+            {"tag_name":"photocraft-v0.10.0-rc.1","prerelease":true,"draft":false,"assets":[]},
+            {"tag_name":"pdfcraft-v0.8.0","prerelease":false,"draft":false,"assets":[]},
+            {"tag_name":"craft-launcher","prerelease":false,"draft":false,"assets":[]},
+            {"tag_name":"craft-launcher-v0.4.8","prerelease":false,"draft":false,"assets":[]},
+            {"tag_name":"artcraft-mcp-v0.1.2","prerelease":false,"draft":false,"assets":[]}]"#;
+        let photo = parse_github_release_list_for_prefix(json, mono, "photocraft-v", false).unwrap().unwrap();
+        assert_eq!(photo.tag, "photocraft-v0.9.6");
+        assert_eq!(photo.version, Some(Version::new(0, 9, 6)));
+        let photo_pre = parse_github_release_list_for_prefix(json, mono, "photocraft-v", true).unwrap().unwrap();
+        assert_eq!(photo_pre.tag, "photocraft-v0.10.0-rc.1");
+        let launcher = parse_github_release_list_for_prefix(json, mono, "craft-launcher-v", false).unwrap().unwrap();
+        assert_eq!(launcher.tag, "craft-launcher-v0.4.8");
+        assert_eq!(launcher.version, Some(Version::new(0, 4, 8)));
+        assert_eq!(parse_github_release_list_for_prefix(json, mono, "lightcraft-v", false).unwrap(), None);
+
+        let atom = r#"
+            <link rel="alternate" href="https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases/tag/photocraft-v0.9.6"/>
+            <link rel="alternate" href="https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases/tag/craft-launcher-v0.4.8"/>
+            <link rel="alternate" href="https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases/tag/photocraft-v0.9.6"/>
+            <link rel="alternate" href="https://github.com/evil/repo/releases/tag/v1.0.0"/>
+        "#;
+        assert_eq!(tags_from_atom(atom, mono), ["photocraft-v0.9.6", "craft-launcher-v0.4.8"]);
+        let from_sums = release_from_sums_with_prefix(mono, "photocraft-v0.9.6", "photocraft-v", &[]);
+        assert_eq!(from_sums.version, Some(Version::new(0, 9, 6)));
     }
 }
