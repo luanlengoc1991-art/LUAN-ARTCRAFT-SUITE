@@ -168,7 +168,8 @@ pub fn write_noted(d: &Drawing, name: impl AsRef<Path>, opts: &SaveOptions) -> R
 /// reads them as that version.
 fn write_dwg(d: &Drawing, version: Version) -> Result<(Vec<u8>, craft_dwg::Unwritten)> {
     let (bridge, omitted) = dxf_write::dwg_bridge(d, version);
-    let (bytes, mut unwritten) = craft_dwg::encode_kept_noted(bridge.as_bytes(), version.code(), d.foreign.version.as_deref()).map_err(dwg_error)?;
+    let (mut bytes, mut unwritten) = craft_dwg::encode_kept_noted(bridge.as_bytes(), version.code(), d.foreign.version.as_deref()).map_err(dwg_error)?;
+    thumbnail::add_to_dwg(d, &mut bytes);
     for (kind, omitted) in omitted {
         let count = unwritten.entry(kind).or_default();
         *count = count.saturating_add(omitted);

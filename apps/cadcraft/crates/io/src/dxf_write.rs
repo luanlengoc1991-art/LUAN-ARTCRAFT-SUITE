@@ -228,7 +228,6 @@ pub(crate) fn dwg_bridge(d: &Drawing, dwg: Version) -> (String, craft_dwg::Unwri
         }
     }
     bridge_markers(&mut tags);
-    let tags = crate::thumbnail::add_to_dxf(d, tags);
     (craft_dxf::write_ascii(&tags), unwritten)
 }
 
