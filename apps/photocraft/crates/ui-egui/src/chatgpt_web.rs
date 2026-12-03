@@ -488,8 +488,8 @@ mod tests {
     fn without_a_document_the_first_image_opens_as_one() {
         // The desktop app's importer, as main.rs sets it up.
         let services = crate::Services {
-            import: Some(Box::new(|name, bytes, depth| {
-                photocraft_io::import_with_svg_group_depth(name, bytes, depth).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
+            import: Some(Box::new(|name, bytes, opts| {
+                photocraft_io::import_with_svg_group_depth(name, bytes, opts.max_group_depth).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
             })),
             ..Default::default()
         };
