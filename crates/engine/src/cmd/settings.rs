@@ -2,7 +2,8 @@
 
 use serde_json::{Value, json};
 
-use super::*;
+use super::{CommandSpec, always, bad, point_param, str_param};
+
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 pub(super) mod iso;
@@ -236,7 +237,7 @@ impl Interactive for SetvarM {
                     }
                 }
             }
-            (Some(n), Input::Text(t)) => match crate::sysvars::set(s, &n, &Value::String(t)) {
+            (Some(n), Input::Text(t)) => match crate::sysvars::set(s, &n, &crate::sysvars::typed_value(&n, t)) {
                 Ok(()) => {
                     s.touch();
                     Ok(Step::Done)
