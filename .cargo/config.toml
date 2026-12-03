@@ -241,3 +241,27 @@ replace-with = "vg-egui-07c20531f897"
 
 [source."vg-egui-07c20531f897"]
 directory = "vendor/git/egui-07c20531f897"
+
+[source."git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d"]
+git = "https://github.com/storytold/craft-libs"
+rev = "33be35625e252cc4f06aa375b3b428521faea37d"
+replace-with = "vg-craft-libs-33be35625e25"
+
+[source."vg-craft-libs-33be35625e25"]
+directory = "vendor/git/craft-libs-33be35625e25"
+
+[source."git+https://github.com/storytold/craft-libs?rev=241ed3863a4a269b414ace0faa41d4ee7a6a48a5"]
+git = "https://github.com/storytold/craft-libs"
+rev = "241ed3863a4a269b414ace0faa41d4ee7a6a48a5"
+replace-with = "vg-craft-libs-241ed3863a4a"
+
+[source."vg-craft-libs-241ed3863a4a"]
+directory = "vendor/git/craft-libs-241ed3863a4a"
+
+[source."git+https://github.com/storytold/filmcraft?rev=e7345f6e04a9bb921c2613a6aa92d162edf39b3b"]
+git = "https://github.com/storytold/filmcraft"
+rev = "e7345f6e04a9bb921c2613a6aa92d162edf39b3b"
+replace-with = "vg-filmcraft-e7345f6e04a9"
+
+[source."vg-filmcraft-e7345f6e04a9"]
+directory = "vendor/git/filmcraft-e7345f6e04a9"

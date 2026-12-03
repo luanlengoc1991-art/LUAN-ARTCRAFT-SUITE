@@ -44,6 +44,9 @@ pub const PARAM_ID_ALIASES: &[(&str, &str, &str)] = &[
     ("ec.key.innerouter", "additionalBackground", "additionalBackground/background1"),
     // Generate: Radio Waves' growth speed was called Velocity; Velocity now moves the wave.
     ("ec.generate.radiowaves", "velocity", "waveMotion/expansion"),
+    // Simulation: CC Ball Action's Instability State is treated as the control After Effects
+    // 24.2 calls Scatter Motion (#3197; an assumption: 24.2 shows no Instability State).
+    ("ec.sim.ccballaction", "instabilityState", "scatterMotion"),
 ];
 
 /// Popup option labels renamed since they were first saved:
@@ -161,6 +164,15 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         ("ec.key.advancedspill", "ultraSettings/tolerance") => Value::Scalar(100.0),
         // Transition: Block Dissolve's blocks had hard edges.
         ("ec.transition.blockdissolve", "softEdges") => Value::Bool(false),
+        // Linear Wipe's feather was a linear ramp with the travel extended by it (#3125).
+        ("ec.transition.linearwipe", "legacyFeather") => Value::Bool(true),
+        // 3D Channel: Cryptomatte's Matte Only put the matte in alpha too (#3127).
+        ("ec.3d.cryptomatte", crate::channel3d::MATTE_ONLY_IN_ALPHA) => Value::Bool(true),
+        // Utility: Cineon Converter version 1, where Gamma 1.7 gave linear output
+        // (`crate::utility::cineon_gamma`).
+        ("ec.utility.cineon", "version") => Value::Scalar(1.0),
+        // Distort: Puppet rigs keep the solve and drawing they were made with (#2866).
+        ("ec.distort.puppet", "solverVersion") => Value::Enum(crate::puppet::SOLVER_ORIGINAL),
         _ => return None,
     })
 }
@@ -182,6 +194,14 @@ fn take_at(g: &mut PropGroup, id: &str) -> Option<Property> {
     match id.split_once('/') {
         None => take_prop(g, id),
         Some((first, rest)) => take_at(g.sub_mut(first)?, rest),
+    }
+}
+
+/// The position of the property at spec id `id` (`a/b/param`) among its siblings.
+fn index_at(g: &PropGroup, id: &str) -> Option<usize> {
+    match id.split_once('/') {
+        None => g.children.iter().position(|c| matches!(c, Node::Prop(p) if p.match_id == id)),
+        Some((first, rest)) => index_at(g.sub(first)?, rest),
     }
 }
 
@@ -239,6 +259,8 @@ fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
         // A path typed as text, or set only by commands, that got a Choose… button (Apply Color
         // LUT's LUT, the OCIO files, #514).
         (ParamUi::Hidden | ParamUi::Text, ParamUi::File { .. }) => pr.ui = ps.ui.clone(),
+        // An internal point that became a control (Liquify's Distortion Mesh Offset, #1194).
+        (ParamUi::Hidden, ParamUi::Point) => pr.ui = ParamUi::Point,
         // Same kind of value: take the spec's hints (units, ranges).
         (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b) || is_numeric_ui(a) && is_numeric_ui(b) => pr.ui = ps.ui.clone(),
         _ => {}
@@ -270,6 +292,12 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         // before it moved into a twirl-down group.
         let found = prop_at(g, ps.id).is_some();
         if !found {
+            // A parameter renamed within its group keeps its place, so expressions that address
+            // it by index still read it.
+            let slot = PARAM_ID_ALIASES
+                .iter()
+                .filter(|(e, old, new)| *e == spec.id && *new == ps.id && old.rsplit_once('/').map(|(p, _)| p) == new.rsplit_once('/').map(|(p, _)| p))
+                .find_map(|(_, old, _)| index_at(g, old));
             let moved = PARAM_ID_ALIASES.iter().filter(|(e, _, new)| *e == spec.id && *new == ps.id).find_map(|(_, old, _)| take_at(g, old)).or_else(|| {
                 let leaf = ps.id.rsplit('/').next().unwrap_or(ps.id);
                 // Not when the top-level leaf is an old id of another parameter (Radio
@@ -291,9 +319,13 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                     pr
                 }
             };
+            let at = |sub: &mut PropGroup| match slot {
+                Some(i) if i <= sub.children.len() => sub.children.insert(i, pr.into()),
+                _ => sub.children.push(pr.into()),
+            };
             match path.and_then(|path| group_at(g, ids, path)) {
-                Some(sub) => sub.children.push(pr.into()),
-                None => g.children.push(pr.into()),
+                Some(sub) => at(sub),
+                None => at(g),
             }
         }
         if let Some(pr) = prop_at(g, ps.id) {
@@ -340,6 +372,46 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         names(g);
     }
     *g != before
+}
+
+/// Make the channel-selection parameters of the saved instance `g` of `spec` static
+/// ([`crate::channel3d::selects_channels`]: not animatable, as in After Effects). Keyframes or an
+/// expression on one (a project from before, or an import) are dropped: it keeps the value of
+/// its first keyframe (else its static value). Returns the names of the parameters that lost
+/// their animation.
+pub fn static_channel_params(spec: &EffectSpec, g: &mut PropGroup) -> Vec<String> {
+    let mut lost = vec![];
+    for ps in spec.params.iter().filter(|ps| crate::channel3d::selects_channels(spec.id, ps.id)) {
+        let Some(pr) = prop_at(g, ps.id) else { continue };
+        pr.static_only = true;
+        if pr.keys.is_empty() && pr.expr.is_none() {
+            continue;
+        }
+        if let Some(first) = pr.keys.first() {
+            pr.value = first.value.clone();
+        }
+        pr.keys.clear();
+        pr.expr = None;
+        lost.push(pr.name.clone());
+    }
+    lost
+}
+
+/// The spec id of the parameter that an instance of `spec` saved at `id` (`a/b/param`) is now:
+/// `id` itself when the spec still has it, the new id of a renamed parameter
+/// ([`PARAM_ID_ALIASES`]), or the twirl-down path of a top-level parameter that moved into a
+/// group, as [`upgrade_instance`] finds them. Returns `None` when no parameter matches.
+pub fn current_param_id(spec: &EffectSpec, id: &str) -> Option<&'static str> {
+    if let Some(ps) = spec.params.iter().find(|ps| ps.id == id) {
+        return Some(ps.id);
+    }
+    if let Some((_, _, new)) = PARAM_ID_ALIASES.iter().find(|(e, old, _)| *e == spec.id && *old == id) {
+        return Some(new);
+    }
+    if id.contains('/') {
+        return None;
+    }
+    spec.params.iter().find(|ps| ps.id.rsplit('/').next() == Some(id)).map(|ps| ps.id)
 }
 
 /// Bring an effect instance saved before project schema 2 into effect space (#227).
@@ -461,6 +533,30 @@ mod tests {
     use super::*;
     use crate::{find, instantiate};
 
+    /// #3271: an import or an older document with a keyed or scripted channel selection
+    /// (Cryptomatte's Layer) keeps the first key's value, static, and names what it lost.
+    #[test]
+    fn channel_selection_becomes_static() {
+        let spec = find("ec.3d.cryptomatte").unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), "Cryptomatte", [100.0, 50.0]);
+        assert!(static_channel_params(spec, &mut g).is_empty(), "a fresh instance loses nothing");
+        let pr = g.get_mut("layer").unwrap();
+        assert!(pr.static_only, "no stopwatch");
+        pr.static_only = false;
+        // (keys at 0 s and 1 s)
+        let first = effectcraft_keyframe::Keyframe::new(Default::default(), Value::Enum(2));
+        let mut second = effectcraft_keyframe::Keyframe::new(Default::default(), Value::Enum(0));
+        second.time.0 = 254_016_000_000;
+        pr.keys = vec![first, second];
+        g.get_mut("layerName").unwrap().expr = Some(effectcraft_project::Expression { text: "'CryptoObject'".into(), enabled: true });
+        assert_eq!(static_channel_params(spec, &mut g), ["Layer", "Layer Name"]);
+        let pr = g.get_mut("layer").unwrap();
+        assert!(pr.static_only && pr.keys.is_empty());
+        assert_eq!(pr.value, Value::Enum(2));
+        assert!(g.get_mut("layerName").unwrap().expr.is_none());
+    }
+
     #[test]
     fn upgrade_is_a_no_op_on_fresh_instances() {
         let mut next = 1;
@@ -497,6 +593,37 @@ mod tests {
         assert_eq!(pr.ui, popup.ui);
     }
 
+    /// #3127: Cryptomatte's Matte Only moved the matte from RGBA to RGB over alpha 1; a project
+    /// saved before has no Matte Only In Alpha switch and gets it on, keeping its render. A fresh
+    /// instance has it off.
+    #[test]
+    fn cryptomatte_saved_before_matte_only_in_rgb_keeps_the_matte_in_alpha() {
+        let id = crate::channel3d::MATTE_ONLY_IN_ALPHA;
+        let mut next = 1;
+        let (spec, mut g) = instance("ec.3d.cryptomatte", &mut next);
+        assert_eq!(g.get(id).map(|p| p.value.clone()), Some(Value::Bool(false)));
+        g.children.retain(|c| c.match_id() != id);
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), SIZE));
+        let pr = g.get(id).expect("added on upgrade");
+        assert_eq!((&pr.value, &pr.ui), (&Value::Bool(true), &ParamUi::Hidden));
+    }
+
+    /// #1797: Shift Channels' menu put Half On before Full Off; a project saved then keeps the
+    /// option it chose, by label.
+    #[test]
+    fn shift_channels_half_on_and_full_off_are_remapped_by_label() {
+        const OLD: [&str; 11] = ["Alpha", "Red", "Green", "Blue", "Luminance", "Hue", "Lightness", "Saturation", "Full On", "Half On", "Full Off"];
+        for (saved, want) in [(9u32, 10u32), (10, 9), (1, 1)] {
+            let mut next = 1;
+            let (spec, mut g) = instance("ec.channel.shiftchannels", &mut next);
+            let pr = g.get_mut("takeGreenFrom").unwrap();
+            pr.ui = ParamUi::Popup { options: OLD.iter().map(|s| s.to_string()).collect() };
+            pr.value = Value::Enum(saved);
+            upgrade_instance(spec, &mut g, &mut Ids(&mut next), SIZE);
+            assert_eq!(g.get("takeGreenFrom").unwrap().value, Value::Enum(want), "saved {saved}");
+        }
+    }
+
     /// #514: Apply Color LUT's LUT was hidden (set only by commands) and the OCIO files were
     /// plain text; old projects get the Choose… file parameter, keeping the path.
     #[test]
@@ -514,6 +641,40 @@ mod tests {
         }
     }
 
+    /// #1194: Liquify's Distortion Mesh Offset was hidden; old projects show it, keeping its value.
+    #[test]
+    fn a_hidden_point_that_became_a_control_is_shown() {
+        let mut next = 1;
+        let (spec, mut g) = instance("ec.distort.liquify", &mut next);
+        let pr = g.get_mut("distortionMeshOffset").unwrap();
+        pr.ui = ParamUi::Hidden;
+        pr.value = Value::Vec2([20.0, -5.0]);
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 100.0]));
+        let pr = g.get("distortionMeshOffset").unwrap();
+        assert_eq!((&pr.ui, &pr.value), (&ParamUi::Point, &Value::Vec2([20.0, -5.0])));
+    }
+
+    /// #3197 review: an old CC Ball Action saved Instability State as its 8th property; renamed to
+    /// Scatter Motion it keeps that place, so an expression that reads `effect(..)(8)` still gets
+    /// the same control (new controls are appended after it).
+    #[test]
+    fn upgrade_renames_a_param_in_place_and_keeps_its_index() {
+        let spec = find("ec.sim.ccballaction").unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), "Ball Grid", [100.0, 50.0]);
+        // The layout an earlier version saved: eight parameters, Instability State last.
+        let old = ["scatter", "rotationAxis", "rotation", "twistProperty", "twistAngle", "gridSpacing", "ballSize", "scatterMotion"];
+        let mut kept: Vec<Property> = old.iter().map(|id| take_prop(&mut g, id).unwrap()).collect();
+        g.children.clear();
+        kept[7].match_id = "instabilityState".into();
+        kept[7].value = Value::Scalar(33.0);
+        g.children.extend(kept.into_iter().map(Node::from));
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        let ids: Vec<&str> = g.children.iter().take(8).map(|c| c.match_id()).collect();
+        assert_eq!(ids, ["scatter", "rotationAxis", "rotation", "twistProperty", "twistAngle", "gridSpacing", "ballSize", "scatterMotion"]);
+        assert_eq!(g.get("scatterMotion").unwrap().value, Value::Scalar(33.0));
+    }
+
     #[test]
     fn upgrade_moves_params_into_twirl_down_groups() {
         let spec = find(crate::warp_stab::ID).unwrap();
@@ -526,6 +687,33 @@ mod tests {
         assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
         assert!(g.get("smoothness").is_none());
         assert_eq!(prop_at(&mut g, "stabilization/smoothness").unwrap().value, Value::Scalar(12.0));
+    }
+
+    /// A saved parameter id maps to the parameter `upgrade_instance` moves it to.
+    #[test]
+    fn current_param_id_follows_renames_and_twirl_down_moves() {
+        let stab = find(crate::warp_stab::ID).unwrap();
+        assert_eq!(current_param_id(stab, "stabilization/smoothness"), Some("stabilization/smoothness"));
+        assert_eq!(current_param_id(stab, "smoothness"), Some("stabilization/smoothness"));
+        let ctc = find("ec.color.changetocolor").unwrap();
+        assert_eq!(current_param_id(ctc, "tolerance"), Some("toleranceGroup/hue"));
+        // Radio Waves' old Velocity is the growth speed, not the new Velocity.
+        let waves = find("ec.generate.radiowaves").unwrap();
+        assert_eq!(current_param_id(waves, "velocity"), Some("waveMotion/expansion"));
+        assert_eq!(current_param_id(stab, "noSuchParam"), None);
+        assert_eq!(current_param_id(stab, "other/smoothness"), None);
+    }
+
+    /// #3125: a Linear Wipe saved before its feather followed After Effects keeps the old ramp;
+    /// a new one doesn't.
+    #[test]
+    fn old_linear_wipes_keep_the_legacy_feather() {
+        let mut next = 1;
+        let (spec, mut g) = instance("ec.transition.linearwipe", &mut next);
+        assert_eq!(g.get("legacyFeather").unwrap().value, Value::Bool(false));
+        take_prop(&mut g, "legacyFeather");
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), SIZE));
+        assert_eq!(g.get("legacyFeather").unwrap().value, Value::Bool(true));
     }
 
     #[test]
@@ -702,7 +890,13 @@ not a stroke",
         let data = effectcraft_track::roto::RotoData {
             base: Some(0),
             span: [0, 10],
-            strokes: vec![effectcraft_track::roto::Stroke { kind: effectcraft_track::roto::StrokeKind::Fg, frame: 0, radius: 5.0, points: vec![[2.0, 2.0]] }],
+            strokes: vec![effectcraft_track::roto::Stroke {
+                kind: effectcraft_track::roto::StrokeKind::Fg,
+                frame: 0,
+                radius: 5.0,
+                points: vec![[2.0, 2.0]],
+                object: 0,
+            }],
         };
         roto.get_mut(crate::roto::STROKES).unwrap().value = Value::Str(data.to_json());
         to_effect_space(spec, &mut roto, SIZE, D, &own);
@@ -718,5 +912,31 @@ not a stroke",
         let before = twirl.clone();
         to_effect_space(spec, &mut twirl, SIZE, [0.0; 2], &|_| [0.0; 2]);
         assert_eq!(twirl, before);
+    }
+
+    #[test]
+    fn cineon_converter_saved_before_its_version_upgrades_to_version_1() {
+        let spec = find("ec.utility.cineon").unwrap();
+        let mut next = 1;
+        let fresh = instantiate(spec, &mut Ids(&mut next), "Cineon Converter", [100.0, 50.0]);
+        assert_eq!(fresh.get("version").unwrap().value, Value::Scalar(2.0));
+        assert_eq!(fresh.get("gamma").unwrap().value, Value::Scalar(1.7));
+        // Gamma, its keyframes and its expression are kept as saved.
+        let mut g = fresh.clone();
+        take_prop(&mut g, "version");
+        let gamma = g.get_mut("gamma").unwrap();
+        gamma.value = Value::Scalar(2.2);
+        gamma.keys = vec![effectcraft_keyframe::Keyframe::new(Default::default(), Value::Scalar(3.4))];
+        gamma.expr = Some(effectcraft_project::Expression { text: "value * 2".into(), enabled: true });
+        let saved = gamma.clone();
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        assert_eq!(g.get("version").unwrap().value, Value::Scalar(1.0));
+        assert_eq!(g.get("gamma"), Some(&saved));
+        // Saved without Gamma too: it takes version 1's default, which gave linear output.
+        let mut g = fresh.clone();
+        take_prop(&mut g, "version");
+        take_prop(&mut g, "gamma");
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        assert_eq!(g.get("gamma").unwrap().value, Value::Scalar(1.7));
     }
 }

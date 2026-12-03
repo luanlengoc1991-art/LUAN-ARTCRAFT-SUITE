@@ -227,7 +227,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/effectcraft.git",
         "branch": "main",
-        "importedCommit": "05955c08b4fd025f1a09882df72e6dbff1a8148a",
+        "importedCommit": "9dcb887121559bee7039f2fb4d050d7e6c103e47",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -238,7 +238,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.10.0",
+      "version": "0.26.0",
       "build": {
         "buildByDefault": true,
         "packages": [
