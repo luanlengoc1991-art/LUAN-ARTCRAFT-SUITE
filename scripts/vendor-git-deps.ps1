@@ -144,6 +144,21 @@ foreach ($id in $Apps) {
         foreach ($n in $needed) {
           $depLines += "$($n.name) = { git = `"$($g.url)`", $($g.refKind) = `"$($g.refValue)`", default-features = false }"
         }
+        $appTomlLines = Get-Content (Join-Path $dir 'Cargo.toml')
+        $inPatch = $false
+        $patchLines = @()
+        foreach ($tl in $appTomlLines) {
+          if ($tl -match '^\[patch\.crates-io\]') { $inPatch = $true; continue }
+          if ($inPatch -and $tl -match '^\[') { $inPatch = $false }
+          if ($inPatch -and $tl -match [regex]::Escape($g.refValue) -and $tl -notmatch 'path\s*=') {
+            $patchLines += $tl
+          }
+        }
+        if ($patchLines.Count -gt 0) {
+          $depLines += ''
+          $depLines += '[patch.crates-io]'
+          $depLines += $patchLines
+        }
         [System.IO.File]::WriteAllText((Join-Path $oneDir 'Cargo.toml'), ($depLines -join "`n") + "`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $oneDir 'src\lib.rs'), "", $utf8NoBom)
         $hid2 = $false

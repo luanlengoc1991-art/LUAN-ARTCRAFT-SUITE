@@ -493,7 +493,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/cadcraft.git",
         "branch": "main",
-        "importedCommit": "fc4e98315a8d771b5ab832f0ade0b5e7b106df7f",
+        "importedCommit": "36e8c31f0db6298d0adc43611a7bb68b1daccda5",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -503,8 +503,8 @@
         "NOTICE"
       ],
       "language": "Rust",
-      "rustVersion": "1.90",
-      "version": "0.7.0",
+      "rustVersion": "1.95",
+      "version": "0.21.0",
       "build": {
         "buildByDefault": true,
         "packages": [

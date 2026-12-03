@@ -4,7 +4,7 @@
 //! "THUMBNAILIMAGE Section"); DWG in the preview container (the DWG bridge's `preview`).
 
 use cadcraft_doc::{Drawing, Space};
-use cadcraft_dxf::{Tag, Value};
+use craft_dxf::{Tag, Value};
 
 /// Most pixels on the preview's longer side.
 const MAX_SIDE: u32 = 256;
@@ -74,6 +74,47 @@ pub(crate) fn add_to_dxf(d: &Drawing, mut tags: Vec<Tag>) -> Vec<Tag> {
         tags.splice(at..at, section(&dib));
     }
     tags
+}
+
+/// ODA DWG preview start/end sentinels.
+const DWG_PREVIEW_START: [u8; 16] = [0x1F, 0x25, 0x6D, 0x07, 0xD4, 0x36, 0x28, 0x28, 0x9D, 0x57, 0xCA, 0x3F, 0x9D, 0x44, 0x10, 0x2B];
+const DWG_PREVIEW_END: [u8; 16] = [0xE0, 0xDA, 0x92, 0xF8, 0x2B, 0xC9, 0xD7, 0xD7, 0x62, 0xA8, 0x35, 0xC0, 0x62, 0xBB, 0xEF, 0xD4];
+const DWG_PREVIEW_HEADER_LEN: usize = 80;
+
+/// Attach the drawing's preview container to an R2004+ DWG (`AC1018`–`AC1032`) by appending the
+/// uncompressed ODA preview container and pointing the header's preview seeker (`0x0D..0x11`) at
+/// it. Unchanged for empty drawings or R2000 (`AC1015`, whose header CRC covers `0x0D..0x11`).
+pub(crate) fn add_to_dwg(d: &Drawing, dwg: &mut Vec<u8>) {
+    if dwg.len() < 0x11 || !dwg.starts_with(b"AC10") || dwg.starts_with(b"AC1015") {
+        return;
+    }
+    let Some(dib) = dib(d).filter(|b| !b.is_empty()) else { return };
+    let Ok(base) = u32::try_from(dwg.len()) else { return };
+    let descriptors_len = 9 * 2;
+    let data_rel = 16 + 4 + 1 + descriptors_len;
+    let overall = 1 + descriptors_len + DWG_PREVIEW_HEADER_LEN + dib.len();
+    let (Ok(overall_u32), Ok(dib_len_u32), Some(hstart)) = (
+        u32::try_from(overall),
+        u32::try_from(dib.len()),
+        base.checked_add(data_rel as u32),
+    ) else {
+        return;
+    };
+    let Some(bmp_start) = hstart.checked_add(DWG_PREVIEW_HEADER_LEN as u32) else { return };
+    dwg[0x0D..0x11].copy_from_slice(&base.to_le_bytes());
+    dwg.reserve(16 + 4 + overall + 16);
+    dwg.extend_from_slice(&DWG_PREVIEW_START);
+    dwg.extend_from_slice(&overall_u32.to_le_bytes());
+    dwg.push(2); // count: header (1) + BMP DIB (2)
+    dwg.push(1);
+    dwg.extend_from_slice(&hstart.to_le_bytes());
+    dwg.extend_from_slice(&(DWG_PREVIEW_HEADER_LEN as u32).to_le_bytes());
+    dwg.push(2);
+    dwg.extend_from_slice(&bmp_start.to_le_bytes());
+    dwg.extend_from_slice(&dib_len_u32.to_le_bytes());
+    dwg.extend_from_slice(&[0u8; DWG_PREVIEW_HEADER_LEN]);
+    dwg.extend_from_slice(&dib);
+    dwg.extend_from_slice(&DWG_PREVIEW_END);
 }
 
 #[cfg(test)]
