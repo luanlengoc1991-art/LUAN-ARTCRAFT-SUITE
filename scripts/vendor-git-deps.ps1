@@ -63,13 +63,20 @@ foreach ($id in $Apps) {
     $hidConfig = $true
   }
   $errLog = Join-Path $Temp "$($a.id).vendor.err"
+  $usedPerSourceFallback = $false
   Push-Location $dir
   try {
     $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
     $out = & cmd /d /c "cargo vendor --locked --versioned-dirs `"$tmp`" 2>`"$errLog`""
     if ($LASTEXITCODE -ne 0) {
-      if (Test-Path $errLog) { Get-Content $errLog | Write-Host -ForegroundColor Red }
-      throw "cargo vendor failed for $($a.id) (exit $LASTEXITCODE)"
+      $errText = if (Test-Path $errLog) { Get-Content -Raw $errLog } else { '' }
+      if ($errText -match 'found duplicate version of package') {
+        Write-Host "  (multiple git revs share a package version; vendoring each git source separately)" -ForegroundColor Yellow
+        $usedPerSourceFallback = $true
+      } else {
+        if ($errText) { Write-Host $errText -ForegroundColor Red }
+        throw "cargo vendor failed for $($a.id) (exit $LASTEXITCODE)"
+      }
     }
   } finally {
     Pop-Location
@@ -77,26 +84,81 @@ foreach ($id in $Apps) {
     if (Test-Path $errLog) { Remove-Item -Force $errLog -ErrorAction SilentlyContinue }
   }
 
-  # git sources from cargo vendor's printed config
-  $gitSources = @()
-  $cur = $null
-  foreach ($line in $out) {
-    if ($line -match '^\[source\."(git\+[^"]+)"\]') { $cur = @{ key = $Matches[1] }; $gitSources += $cur; continue }
-    if ($cur -and $line -match '^(git|rev|branch|tag) = "([^"]+)"') { if ($Matches[1] -eq 'git') { $cur.url = $Matches[2] } else { $cur.refKind = $Matches[1]; $cur.refValue = $Matches[2] } }
-    if ($line -match '^\[source\.vendored-sources\]') { $cur = $null }
-  }
-  if ($gitSources.Count -eq 0) { Write-Host '  no git dependencies'; Remove-Item -Recurse -Force $tmp; continue }
-
   # Cargo.lock: which packages come from which git source (source = "git+URL?rev=X#commit")
   $lock = Get-Content -Raw (Join-Path $dir 'Cargo.lock')
   $pkgs = [regex]::Matches($lock, '(?ms)^\[\[package\]\]\s*\nname = "([^"]+)"\s*\nversion = "([^"]+)"\s*\nsource = "(git\+[^"#]+)#[0-9a-f]+"')
   $unusedPatches = [regex]::Matches($lock, '(?ms)^\[\[patch\.unused\]\]\s*\nname = "([^"]+)"\s*\nversion = "([^"]+)"\s*\nsource = "(git\+[^"#]+)#[0-9a-f]+"')
+
+  # git sources from cargo vendor's printed config (or directly from Cargo.lock in fallback mode)
+  $gitSources = @()
+  if (-not $usedPerSourceFallback) {
+    $cur = $null
+    foreach ($line in $out) {
+      if ($line -match '^\[source\."(git\+[^"]+)"\]') { $cur = @{ key = $Matches[1] }; $gitSources += $cur; continue }
+      if ($cur -and $line -match '^(git|rev|branch|tag) = "([^"]+)"') { if ($Matches[1] -eq 'git') { $cur.url = $Matches[2] } else { $cur.refKind = $Matches[1]; $cur.refValue = $Matches[2] } }
+      if ($line -match '^\[source\.vendored-sources\]') { $cur = $null }
+    }
+  } else {
+    $seenKeys = [ordered]@{}
+    foreach ($m in (@($pkgs) + @($unusedPatches))) {
+      $k = $m.Groups[3].Value
+      if ($seenKeys.Contains($k)) { continue }
+      if ($k -match '^git\+([^?]+)\?(rev|branch|tag)=(.+)$') {
+        $seenKeys[$k] = @{ key = $k; url = $Matches[1]; refKind = $Matches[2]; refValue = $Matches[3] }
+      }
+    }
+    $gitSources = @($seenKeys.Values)
+  }
+  if ($gitSources.Count -eq 0) { Write-Host '  no git dependencies'; if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }; continue }
+
   foreach ($g in $gitSources) {
     $slug = Get-Slug $g.url $g.refValue
     $g.dir = $slug
     $g.name = "vg-$slug"
     $dest = Join-Path $vendorRoot $slug
     $count = 0
+    $srcTmp = $tmp
+    if ($usedPerSourceFallback) {
+      $needed = @()
+      foreach ($p in $pkgs) {
+        if ($p.Groups[3].Value -ne $g.key) { continue }
+        $crate = "$($p.Groups[1].Value)-$($p.Groups[2].Value)"
+        $target = Join-Path $dest $crate
+        if ((-not (Test-Path $target)) -or (Test-Path (Join-Path $target '.unused-patch-stub'))) {
+          $needed += @{ name = $p.Groups[1].Value; crate = $crate }
+        }
+      }
+      if ($needed.Count -gt 0) {
+        $oneDir = Join-Path $Temp "_one_$slug"
+        $oneVendor = Join-Path $Temp "_one_v_$slug"
+        if (Test-Path $oneDir) { Remove-Item -Recurse -Force $oneDir }
+        if (Test-Path $oneVendor) { Remove-Item -Recurse -Force $oneVendor }
+        New-Item -ItemType Directory -Force -Path (Join-Path $oneDir 'src') | Out-Null
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        $depLines = @('[package]', 'name = "vendor-helper"', 'version = "0.0.0"', 'edition = "2021"', '', '[dependencies]')
+        foreach ($n in $needed) {
+          $depLines += "$($n.name) = { git = `"$($g.url)`", $($g.refKind) = `"$($g.refValue)`", default-features = false }"
+        }
+        [System.IO.File]::WriteAllText((Join-Path $oneDir 'Cargo.toml'), ($depLines -join "`n") + "`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $oneDir 'src\lib.rs'), "", $utf8NoBom)
+        $hid2 = $false
+        if (Test-Path $configPath) { Move-Item -Force $configPath $configBackup; $hid2 = $true }
+        Push-Location $oneDir
+        try {
+          $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+          $null = & cmd /d /c "cargo vendor --versioned-dirs `"$oneVendor`" 2>`"$errLog`""
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path $errLog) { Get-Content $errLog | Write-Host -ForegroundColor Red }
+            throw "per-source cargo vendor failed for $($g.key) (exit $LASTEXITCODE)"
+          }
+        } finally {
+          Pop-Location
+          if ($hid2 -and (Test-Path $configBackup)) { Move-Item -Force $configBackup $configPath }
+          if (Test-Path $errLog) { Remove-Item -Force $errLog -ErrorAction SilentlyContinue }
+        }
+        $srcTmp = $oneVendor
+      }
+    }
     foreach ($p in $pkgs) {
       if ($p.Groups[3].Value -ne $g.key) { continue }
       $crate = "$($p.Groups[1].Value)-$($p.Groups[2].Value)"
@@ -106,9 +168,12 @@ foreach ($id in $Apps) {
       }
       if (-not (Test-Path $target)) {
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
-        Copy-Item -Recurse (Join-Path $tmp $crate) $target
+        Copy-Item -Recurse (Join-Path $srcTmp $crate) $target
       }
       $count++
+    }
+    if ($usedPerSourceFallback -and $srcTmp -ne $tmp) {
+      Remove-Item -Recurse -Force (Join-Path $Temp "_one_$slug"), $srcTmp -ErrorAction SilentlyContinue
     }
     foreach ($u in $unusedPatches) {
       if ($u.Groups[3].Value -ne $g.key) { continue }
@@ -132,7 +197,7 @@ foreach ($id in $Apps) {
     $sources[$g.key] = $g
     Write-Host ("  {0,-48} {1} crate(s)" -f "vendor/git/$slug", $count)
   }
-  Remove-Item -Recurse -Force $tmp
+  if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 }
 
 $sb = New-Object System.Text.StringBuilder
