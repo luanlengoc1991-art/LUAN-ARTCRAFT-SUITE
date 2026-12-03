@@ -56,7 +56,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/vectorcraft.git",
         "branch": "main",
-        "importedCommit": "0a33cff3f6e2a1e9e672f4c3816f58cd8d3d032e",
+        "importedCommit": "ce619b982dc89f28084f375d902beb2362e9a936",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -67,7 +67,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.11.0",
+      "version": "0.25.1",
       "build": {
         "buildByDefault": true,
         "packages": [
