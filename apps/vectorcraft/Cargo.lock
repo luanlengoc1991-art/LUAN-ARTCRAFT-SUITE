@@ -8944,7 +8944,6 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-geom 0.25.1",
- "vectorcraft-mcp",
  "vectorcraft-pdf",
  "vectorcraft-testkit",
  "vectorcraft-text",
