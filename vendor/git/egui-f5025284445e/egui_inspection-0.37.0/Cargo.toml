@@ -1,0 +1,4 @@
+[package]
+name = "egui_inspection"
+version = "0.37.0"
+edition = "2021"

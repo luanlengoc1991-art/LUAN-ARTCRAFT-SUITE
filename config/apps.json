@@ -98,7 +98,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/filmcraft.git",
         "branch": "main",
-        "importedCommit": "f03e21556d8e3a7155b91892d958debd5255d7af",
+        "importedCommit": "8f6514c47114243a64eff5850ad9809413f6e850",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -109,7 +109,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.8.0",
+      "version": "0.21.0",
       "build": {
         "buildByDefault": true,
         "packages": [
