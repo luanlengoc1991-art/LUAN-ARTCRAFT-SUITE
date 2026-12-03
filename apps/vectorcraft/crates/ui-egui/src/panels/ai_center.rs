@@ -664,7 +664,7 @@ mod desktop {
         let Some(exe) = s.agents.as_ref().and_then(|v| v.iter().find(|(a, _)| *a == agent)).map(|(_, p)| p.clone()) else { return };
         s.transcript.push(Line::User(prompt.clone()));
         s.review = None;
-        let port = match app.ensure_control() {
+        let (port, token_file) = match app.ensure_control() {
             Ok(p) => p,
             Err(e) => {
                 s.transcript.push(Line::Error(format!("Couldn't open the control channel: {e}")));
@@ -676,7 +676,7 @@ mod desktop {
             return;
         };
         let resume = if agent == Agent::Claude { s.session.clone() } else { None };
-        let (program, args) = agent_command(agent, &exe, &prompt, &cli, port, resume.as_deref());
+        let (program, args) = agent_command(agent, &exe, &prompt, &cli, port, &token_file, resume.as_deref());
         let mut cmd = Command::new(&program);
         cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Requests use the signed-in account's plan, never an API key that would bill per token.
@@ -716,13 +716,14 @@ mod desktop {
 
     /// The program and arguments that hand `prompt` to `agent`, with VectorCraft's MCP server for
     /// this window.
-    pub(crate) fn agent_command(agent: Agent, exe: &Path, prompt: &str, cli: &Path, port: u16, resume: Option<&str>) -> (PathBuf, Vec<String>) {
+    pub(crate) fn agent_command(agent: Agent, exe: &Path, prompt: &str, cli: &Path, port: u16, token_file: &Path, resume: Option<&str>) -> (PathBuf, Vec<String>) {
         let addr = format!("127.0.0.1:{port}");
         let cli = cli.to_string_lossy().to_string();
+        let token_path = token_file.to_string_lossy().to_string();
         let sys = system_prompt(port);
         let args = match agent {
             Agent::Claude => {
-                let config = json!({"mcpServers": {SERVER: {"command": cli, "args": ["mcp", "--connect", addr]}}}).to_string();
+                let config = json!({"mcpServers": {SERVER: {"command": cli, "args": ["mcp", "--connect", addr], "env": {"VECTORCRAFT_CONTROL_TOKEN_FILE": token_path}}}}).to_string();
                 // The same conversation goes on, so "make it bigger" knows what "it" is.
                 let resume = resume.map(|id| vec!["--resume".to_string(), id.to_string()]).unwrap_or_default();
                 resume
@@ -751,6 +752,8 @@ mod desktop {
                 format!("mcp_servers.{SERVER}.command={}", toml_string(&cli)),
                 "-c".into(),
                 format!("mcp_servers.{SERVER}.args=[\"mcp\", \"--connect\", {}]", toml_string(&addr)),
+                "-c".into(),
+                format!("mcp_servers.{SERVER}.env.VECTORCRAFT_CONTROL_TOKEN_FILE={}", toml_string(&token_path)),
                 format!("{sys}\n\n{prompt}"),
             ],
             // Cursor Agent uses the MCP servers registered with Cursor (ArtCraft MCP reaches the
@@ -1123,7 +1126,7 @@ mod desktop {
                 None => {
                     if ui.button(tl!("Turn on")).clicked() {
                         match app.ensure_control() {
-                            Ok(p) => s.log(format!("control channel on 127.0.0.1:{p}")),
+                            Ok((p, _)) => s.log(format!("control channel on 127.0.0.1:{p}")),
                             Err(e) => s.log(format!("control channel: {e}")),
                         }
                     }
@@ -1180,11 +1183,14 @@ mod desktop {
     /// The MCP server entry for this window, for any MCP client.
     fn copy_config(app: &VectorcraftApp) -> String {
         let cli = cli_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "vectorcraft-cli".into());
-        let args = match app.control_port {
-            Some(p) => json!(["mcp", "--connect", format!("127.0.0.1:{p}")]),
-            None => json!(["mcp"]),
+        let mut entry = match app.control_port {
+            Some(p) => json!({"command": cli, "args": ["mcp", "--connect", format!("127.0.0.1:{p}")]}),
+            None => json!({"command": cli, "args": ["mcp"]}),
         };
-        serde_json::to_string_pretty(&json!({"mcpServers": {SERVER: {"command": cli, "args": args}}})).unwrap_or_default()
+        if let Some(file) = app.control_token_file.as_ref() {
+            entry["env"] = json!({"VECTORCRAFT_CONTROL_TOKEN_FILE": file.to_string_lossy()});
+        }
+        serde_json::to_string_pretty(&json!({"mcpServers": {SERVER: entry}})).unwrap_or_default()
     }
 
     /// Runs the MCP server's handshake (`initialize`, `tools/list`) the way a client would: against
@@ -1192,19 +1198,23 @@ mod desktop {
     fn test(app: &VectorcraftApp, s: &mut State) {
         let (tx, rx) = channel();
         let port = app.control_port;
+        let token_file = app.control_token_file.clone();
         s.test = None;
         s.test_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(handshake(port));
+            let _ = tx.send(handshake(port, token_file.as_deref()));
         });
     }
 
-    fn handshake(port: Option<u16>) -> Result<String, String> {
+    fn handshake(port: Option<u16>, token_file: Option<&Path>) -> Result<String, String> {
         let cli = cli_path().ok_or("vectorcraft-cli wasn't found next to the app")?;
         let mut cmd = Command::new(&cli);
         cmd.arg("mcp");
         if let Some(p) = port {
             cmd.args(["--connect", &format!("127.0.0.1:{p}")]);
+        }
+        if let Some(file) = token_file {
+            cmd.env("VECTORCRAFT_CONTROL_TOKEN_FILE", file);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         no_window(&mut cmd);
@@ -1431,6 +1441,7 @@ mod desktop {
                 "Đổi màu logo thành xanh ngọc",
                 Path::new("C:/vc/vectorcraft-cli.exe"),
                 7981,
+                Path::new("C:/vc/vectorcraft.token"),
                 None,
             );
             assert_eq!(prog, PathBuf::from("claude.exe"));
@@ -1438,6 +1449,7 @@ mod desktop {
             let at = args.iter().position(|a| a == "--mcp-config").unwrap();
             let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
             assert_eq!(config["mcpServers"]["vectorcraft"]["args"], json!(["mcp", "--connect", "127.0.0.1:7981"]));
+            assert_eq!(config["mcpServers"]["vectorcraft"]["env"]["VECTORCRAFT_CONTROL_TOKEN_FILE"], "C:/vc/vectorcraft.token");
             assert!(args.contains(&"--strict-mcp-config".to_string()));
             let allow = args.iter().position(|a| a == "--allowedTools").unwrap();
             assert_eq!(args[allow + 1], "mcp__vectorcraft");
@@ -1445,10 +1457,19 @@ mod desktop {
 
         #[test]
         fn codex_gets_the_server_as_config_overrides() {
-            let (_, args) = agent_command(Agent::Codex, Path::new("codex.cmd"), "hi", Path::new("C:\\vc\\vectorcraft-cli.exe"), 7979, None);
+            let (_, args) = agent_command(
+                Agent::Codex,
+                Path::new("codex.cmd"),
+                "hi",
+                Path::new("C:\\vc\\vectorcraft-cli.exe"),
+                7979,
+                Path::new("C:\\vc\\vectorcraft.token"),
+                None,
+            );
             assert_eq!(args[0], "exec");
             assert!(args.iter().any(|a| a == "mcp_servers.vectorcraft.command=\"C:\\\\vc\\\\vectorcraft-cli.exe\""));
             assert!(args.iter().any(|a| a.contains("\"127.0.0.1:7979\"")));
+            assert!(args.iter().any(|a| a.contains("VECTORCRAFT_CONTROL_TOKEN_FILE")));
             assert!(args.last().unwrap().ends_with("hi"));
         }
 
@@ -1466,7 +1487,7 @@ mod desktop {
 
         #[test]
         fn a_follow_up_continues_the_claude_conversation() {
-            let (_, args) = agent_command(Agent::Claude, Path::new("claude.exe"), "to hơn", Path::new("vc-cli"), 7979, Some("abc-123"));
+            let (_, args) = agent_command(Agent::Claude, Path::new("claude.exe"), "to hơn", Path::new("vc-cli"), 7979, Path::new("vc.token"), Some("abc-123"));
             assert_eq!(args[..2], ["--resume".to_string(), "abc-123".to_string()]);
             assert_eq!(args[2], "-p");
         }
