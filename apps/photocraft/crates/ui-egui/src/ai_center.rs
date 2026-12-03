@@ -291,7 +291,7 @@ mod desktop {
             let mut open = true;
             let right = ctx.content_rect().right_top() + egui::vec2(-380.0, 90.0);
             egui::Window::new(tl!("AI / MCP Command Center"))
-                .id(egui::Id::new("aiCenterWindow"))
+                .id(egui::Id::unique("aiCenterWindow"))
                 .open(&mut open)
                 .default_pos(right)
                 .default_width(360.0)
@@ -701,15 +701,15 @@ mod desktop {
     /// [`local_command`]. False when it's one for the AI.
     fn run_locally(app: &mut PhotocraftApp, s: &mut State, ctx: &Context, prompt: &str) -> bool {
         let lang = crate::i18n::current();
-        let commands: Vec<(String, Vec<String>)> = crate::menus::menu_items(app)
+        let commands: Vec<(String, Vec<String>)> = crate::menus::menu_rows(app)
             .into_iter()
-            .filter(|m| m.enabled && !m.id.is_empty())
+            .filter(|m| m.enabled && !m.command.id.is_empty())
             .map(|m| {
-                let mut names = vec![m.label.clone(), crate::i18n::tr_id(lang, &m.id, &m.label).to_string()];
+                let mut names = vec![m.label.clone(), crate::i18n::tr_id(lang, &m.command.id, &m.label).to_string()];
                 if let Some(last) = m.path.last() {
                     names.push(format!("{last} {}", m.label));
                 }
-                (m.id, names)
+                (m.command.id, names)
             })
             .collect();
         let Some((id, params)) = local_command(prompt, &commands, "layer.new.layer") else { return false };
@@ -1646,7 +1646,7 @@ mod desktop {
         fn the_window_menu_item_is_enabled_and_listed() {
             let app = crate::PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
             assert!(crate::menus::is_enabled(&app, COMMAND), "Window › AI / MCP Command Center must not be greyed out");
-            let item = crate::menus::menu_items(&app).into_iter().find(|m| m.id == COMMAND).expect("in the menus");
+            let item = crate::menus::menu_rows(&app).into_iter().find(|m| m.command.id == COMMAND).expect("in the menus");
             assert!(item.enabled);
             assert_eq!(item.path.first().map(String::as_str), Some("Window"));
         }
