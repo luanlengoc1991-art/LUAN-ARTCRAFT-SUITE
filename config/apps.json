@@ -367,7 +367,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/wordcraft.git",
         "branch": "main",
-        "importedCommit": "fc41918814f62645b6746ed68e71e8c2c2e85d6f",
+        "importedCommit": "98e617806b194261c9f0a4fd7d63592c11827487",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -377,8 +377,8 @@
         "NOTICE"
       ],
       "language": "Rust",
-      "rustVersion": "1.90",
-      "version": "0.7.0",
+      "rustVersion": "1.95",
+      "version": "0.18.1",
       "build": {
         "buildByDefault": true,
         "packages": [
