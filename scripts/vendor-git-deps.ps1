@@ -112,6 +112,11 @@ foreach ($id in $Apps) {
   if ($gitSources.Count -eq 0) { Write-Host '  no git dependencies'; if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }; continue }
 
   foreach ($g in $gitSources) {
+    # Skip git repos whose build.rs compiles files outside the crate directory (e.g. storytold/harfbuzz -> ../../src).
+    if ($g.url -match '/harfbuzz(\.git)?$') {
+      Write-Host "  skipping $($g.url) (build.rs compiles ../../src outside crate root)" -ForegroundColor Yellow
+      continue
+    }
     $slug = Get-Slug $g.url $g.refValue
     $g.dir = $slug
     $g.name = "vg-$slug"
