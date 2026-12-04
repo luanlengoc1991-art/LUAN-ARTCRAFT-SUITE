@@ -57,7 +57,7 @@ bạn sửa apps/<app>/ → git push
        tính phiên bản mới (scripts/release-version.ps1: luôn cao hơn bản trước, ví dụ 0.9.0 → 0.9.1)
        đặt phiên bản vào mã (cargo xtask version set, chỉ trong lúc build, không commit)
        build .exe + .msi bằng công cụ đóng gói gốc, tạo Release `<app>-v<ver>` trên luanlengoc1991-art/LUAN-ARTCRAFT-SUITE
-   → ArtCraft Launcher trên mọi máy hỏi GitHub 20 phút/lần, tự tải và cài bản mới
+   → ArtCraft Launcher trên mọi máy kiểm tra GitHub ngay khi mở và mỗi 1 phút trong nền (ETag 304, 0 quota), tự tải và cài bản mới
        (tự cập nhật bật mặc định; tắt được trong Settings)
    → <app>-cli.exe (MCP) nằm trong cùng file .msi nên cập nhật cùng lúc, cùng đường dẫn
 ```

@@ -141,6 +141,9 @@ pub struct LauncherUi {
     sent_options: Option<BackendOptions>,
     /// Unix seconds of the last look at what's installed (startup counts).
     last_detect: i64,
+    /// Unix seconds of the last `CheckForUpdates` command sent (avoids duplicate requests while
+    /// waiting for `CheckFinished`).
+    last_check_sent: Option<i64>,
     /// Whether the window had focus last frame, to re-check when the user comes back to it.
     was_focused: bool,
     /// Versions of apps or the launcher already queued for auto-update during this session,
@@ -219,6 +222,7 @@ impl LauncherUi {
             cjk_font,
             sent_options: None,
             last_detect: 0,
+            last_check_sent: None,
             was_focused: true,
             auto_update_attempted: std::collections::BTreeSet::new(),
             suite_sync: None,
@@ -305,6 +309,7 @@ impl LauncherUi {
         if !self.started {
             self.started = true;
             self.utc_offset = host.utc_offset();
+            self.last_check_sent = Some(self.backend.now());
             self.backend.send(Command::CheckForUpdates { force: false });
         }
         let now = self.backend.now();
@@ -319,10 +324,12 @@ impl LauncherUi {
             self.last_detect = now;
             self.backend.send(Command::Detect);
         }
+        let last_check = self.settings.last_check.into_iter().chain(self.last_check_sent).max();
         if let Some(every) = self.settings.check_every.seconds()
             && !self.checking
-            && self.settings.last_check.is_none_or(|t| now - t >= every)
+            && (came_back || last_check.is_none_or(|t| now - t >= every))
         {
+            self.last_check_sent = Some(now);
             self.backend.send(Command::CheckForUpdates { force: false });
         }
         let mut changed = false;

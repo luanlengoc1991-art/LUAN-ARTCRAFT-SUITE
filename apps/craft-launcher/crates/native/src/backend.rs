@@ -25,16 +25,17 @@ use crate::source::{GitHubSource, ReleaseSource};
 /// The longest the launcher's own update waits for other installs to end before it gives up
 /// (it can be cancelled sooner).
 const RESTART_WAIT: Duration = Duration::from_secs(10 * 60);
-/// Automatic checks closer together than this reuse the last answers. The UI asks every five
-/// minutes; this stops a burst of requests (refresh, focus, timers) from repeating work.
-const FRESH_FOR: i64 = 4 * 60;
+/// Automatic checks closer together than this reuse the last answers. The UI asks every minute;
+/// this stops a burst of requests (refresh, focus, timers) from repeating work.
+const FRESH_FOR: i64 = 30;
 /// Once every app has loaded, GitHub is asked about an app the feed can't vouch for at most this
 /// often (pressing Refresh asks right away).
-/// LUAN-ARTCRAFT-SUITE: 20 minutes (was an hour): GitHub is the only source now, and 14 repos
-/// three times an hour stays under its 60 unauthenticated requests an hour.
-const GITHUB_FALLBACK_EVERY: i64 = 20 * 60;
+/// LUAN-ARTCRAFT-SUITE: 1 minute (all 14 apps share 1 coalesced ETag request against the unified
+/// repo, costing 0 API quota on `304 Not Modified`, so machines pick up new releases almost
+/// immediately without waiting 20 minutes).
+const GITHUB_FALLBACK_EVERY: i64 = 60;
 /// Until every app has loaded once, GitHub may be asked a little more eagerly.
-const EARLY_GITHUB_EVERY: i64 = 5 * 60;
+const EARLY_GITHUB_EVERY: i64 = 30;
 /// Tries at the feed per check (after the very first poll). The pause between tries is the
 /// [`FeedThrottle`]'s: seconds during the first load, so a check retries; a minute or more after
 /// that, so a check then tries once and the retries come from the next checks.

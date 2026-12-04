@@ -48,7 +48,8 @@ push thay đổi lên repo này.
    trong danh sách mà máy chưa có thì launcher tự cài, cùng với ArtCraft MCP. MCP được đăng ký sẵn
    vào Claude Code và Cursor.
 3. Khi bạn push thay đổi lên `main`, GitHub build và phát hành bản mới. Launcher trên mọi máy thấy
-   bản mới trong vòng khoảng 20 phút, gửi thông báo và tự cập nhật. Khi xong sẽ có thêm một thông
+   bản mới gần như ngay lập tức (kiểm tra ngay khi mở/quay lại cửa sổ và mỗi 1 phút trong nền bằng
+   ETag `304`), gửi thông báo và tự cập nhật. Khi xong sẽ có thêm một thông
    báo "… updated to …". Tab **Updates** trong launcher có nút cập nhật tay, còn thanh **ArtCraft
    MCP** ở đầu danh sách app có nút cập nhật MCP.
 4. Muốn thêm hoặc bớt app trên mọi máy: sửa `config/suite-sync.json` rồi push. Gỡ app khỏi danh

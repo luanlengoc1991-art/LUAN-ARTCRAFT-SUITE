@@ -71,11 +71,12 @@ impl CheckEvery {
         }
     }
 
-    /// How often to look. Checks ask ArtCraft's release feed (one cheap request; GitHub only as a
-    /// fallback), so automatic checks run every five minutes.
+    /// How often to look. LUAN-ARTCRAFT-SUITE: all 14 apps share one coalesced ETag request
+    /// against the unified repository (0 API quota on `304 Not Modified`), so automatic checks
+    /// run every minute for near-instant updates across every machine.
     pub fn seconds(self) -> Option<i64> {
         match self {
-            Self::Hour | Self::FourHours | Self::Day => Some(5 * 60),
+            Self::Hour | Self::FourHours | Self::Day => Some(60),
             Self::Never => None,
         }
     }
