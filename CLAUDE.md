@@ -24,15 +24,17 @@ each imported from its official upstream at `github.com/storytold/<id>` with **g
 | deckcraft | DeckCraft (presentations) | storytold/deckcraft |
 | cadcraft | CADCraft (CAD, drafting) | storytold/cadcraft |
 | gridcraft | GridCraft (spreadsheets) | storytold/gridcraft |
-| craft-launcher | ArtCraft Launcher (installs/updates the apps) | storytold/craft-launcher, **customized**: installs from luanlengoc1991-art/<id> releases, vendor feed off |
+| craft-launcher | ArtCraft Launcher (installs/updates the apps) | storytold/craft-launcher, **customized**: installs all apps and itself from `luanlengoc1991-art/LUAN-ARTCRAFT-SUITE` (`<id>-v<ver>` tags), screenshots in `assets/launcher-screenshots/`, vendor feed off |
 
 **Independence (owner's requirement):** nothing may depend on storytold at build or install time.
 - Pinned git deps are vendored in `vendor/git/` + root `.cargo/config.toml`
   (`scripts/vendor-git-deps.ps1`). After any change that pins a new git rev, re-run it and commit
   `vendor/` + `.cargo/config.toml`. Never hand-edit files under `vendor/` (checksummed).
-- Installers are published to `luanlengoc1991-art/<id>` Releases (`scripts/publish-release.ps1`,
-  tag `v<version>`); the launcher reads only those. `luanlengoc1991-art/photocraft-fork-old` and
-  `vectorcraft-fork-old` are the owner's old forks: keep them, don't publish there.
+- All installers (8 built apps + `craft-launcher` + `artcraft-mcp` + `artcraft-thumbs`) are
+  published to this single repo `luanlengoc1991-art/LUAN-ARTCRAFT-SUITE` (`scripts/publish-release.ps1`,
+  tags `<id>-v<version>`, `--latest=false` so `releases/latest` stays ArtCraft MCP's link); the
+  launcher reads only this repo (1 coalesced API call for all apps). Legacy standalone repos
+  (`photocraft`, ..., `craft-launcher`, `craft-launcher-assets`, `*-fork-old`) are archived.
 - See `docs/INDEPENDENCE.md`.
 
 **Continuous delivery:** every push to `main` that changes `apps/<id>/` (for apps with

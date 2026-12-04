@@ -4,7 +4,8 @@
 
 .DESCRIPTION
   source = [workspace.package] version in apps/<id>/Cargo.toml (pre-release suffix dropped)
-  last   = tag of the latest release in the app's releaseRepo (v prefix dropped), if any
+  last   = highest published release matching `<id>-v<X.Y.Z>` in releaseRepo (or `v<X.Y.Z>` if
+           pointing at a standalone repo), if any
   next   = source when source > last, else last with the patch number + 1
 
   The launcher compares the installed MSI version (X.Y.Z) with the latest release, so every
@@ -22,8 +23,22 @@ if (-not (Test-Command gh) -and (Test-Path "$ghDir\gh.exe")) { $env:PATH = "$ghD
 
 $a = Get-App $App
 $source = [version](((Get-AppVersion $a) -split '[-+]')[0])
-$tag = & gh release view -R $a.releaseRepo --json tagName --jq .tagName 2>$null
-if ($LASTEXITCODE -ne 0 -or -not $tag) { Write-Output $source.ToString(); exit 0 }
-$last = [version](($tag.Trim().TrimStart('v') -split '[-+]')[0])
+$prefix = "$($a.id)-v"
+$raw = & gh release list -R $a.releaseRepo --limit 200 --json tagName,isDraft 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $raw) { Write-Output $source.ToString(); exit 0 }
+
+$releases = $raw | ConvertFrom-Json
+$last = $null
+foreach ($rel in @($releases)) {
+  if ($rel.isDraft) { continue }
+  $tag = [string]$rel.tagName
+  if (-not $tag.StartsWith($prefix)) { continue }
+  $core = ($tag.Substring($prefix.Length) -split '[-+]')[0]
+  try {
+    $v = [version]$core
+    if ($null -eq $last -or $v -gt $last) { $last = $v }
+  } catch { }
+}
+if ($null -eq $last) { Write-Output $source.ToString(); exit 0 }
 if ($source -gt $last) { Write-Output $source.ToString() }
 else { Write-Output ('{0}.{1}.{2}' -f $last.Major, $last.Minor, ($last.Build + 1)) }

@@ -183,18 +183,25 @@ impl WebBackend {
         wasm_bindgen_futures::spawn_local(async move {
             events.borrow_mut().push(Event::CheckStarted);
             let mut limited = None;
+            let monorepo = fetch_release_list(catalog::LAUNCHER_REPO).await;
+            if let Err(Some(reset)) = &monorepo {
+                limited = Some(*reset);
+            }
             for app in &SUITE {
-                let latest = latest(app.repo, pre).await;
-                if let Err(Some(reset)) = &latest {
-                    limited = Some(*reset);
-                }
-                let latest = latest.unwrap_or_else(|e| {
-                    LatestRelease::Failed(if e.is_some() { "GitHub's hourly limit was reached".into() } else { "couldn't reach GitHub".into() })
-                });
+                let latest = match &monorepo {
+                    Ok(all) => release::pick_release_for_prefix(all, app.tag_prefix, pre)
+                        .map_or(LatestRelease::None, LatestRelease::Found),
+                    Err(e) => LatestRelease::Failed(if e.is_some() {
+                        "GitHub's hourly limit was reached".into()
+                    } else {
+                        "couldn't reach GitHub".into()
+                    }),
+                };
                 events.borrow_mut().push(Event::Latest { app: app.id.to_string(), latest, from: Origin::GitHub });
                 ctx.request_repaint();
             }
-            if let Ok(LatestRelease::Found(r)) = latest(catalog::LAUNCHER_REPO, false).await
+            if let Ok(all) = &monorepo
+                && let Some(r) = release::pick_release_for_prefix(all, catalog::LAUNCHER.tag_prefix, false)
                 && let (Some(l), Some(c)) = (r.version.as_ref(), version::parse(env!("CARGO_PKG_VERSION")))
                 && version::is_newer(l, &c)
             {
@@ -251,13 +258,10 @@ async fn picture(url: &str) -> Result<Vec<u8>, PictureError> {
     Ok(bytes)
 }
 
-/// The latest release; `Err(Some(reset))` when rate-limited, `Err(None)` on other failures.
-async fn latest(repo: &str, prereleases: bool) -> Result<LatestRelease, Option<i64>> {
-    let url = if prereleases {
-        format!("https://api.github.com/repos/{repo}/releases?per_page=30")
-    } else {
-        format!("https://api.github.com/repos/{repo}/releases/latest")
-    };
+/// All non-draft releases of `repo` in one API call; `Err(Some(reset))` when rate-limited,
+/// `Err(None)` on other failures.
+async fn fetch_release_list(repo: &str) -> Result<Vec<Release>, Option<i64>> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let window = web_sys::window().ok_or(None)?;
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
@@ -267,7 +271,7 @@ async fn latest(repo: &str, prereleases: bool) -> Result<LatestRelease, Option<i
     let resp: web_sys::Response = JsFuture::from(window.fetch_with_request(&request)).await.map_err(|_| None)?.dyn_into().map_err(|_| None)?;
     match resp.status() {
         200 => {}
-        404 => return Ok(LatestRelease::None),
+        404 => return Ok(Vec::new()),
         403 | 429 => {
             let reset = resp.headers().get("x-ratelimit-reset").ok().flatten().and_then(|r| r.parse().ok());
             return Err(Some(reset.unwrap_or(0)));
@@ -275,12 +279,8 @@ async fn latest(repo: &str, prereleases: bool) -> Result<LatestRelease, Option<i
         _ => return Err(None),
     }
     let text = JsFuture::from(resp.text().map_err(|_| None)?).await.map_err(|_| None)?.as_string().ok_or(None)?;
-    let found: Option<Release> = if prereleases {
-        release::parse_github_release_list(&text, repo, true).map_err(|_| None)?
-    } else {
-        Some(release::parse_github_release(&text, repo).map_err(|_| None)?)
-    };
-    Ok(found.map_or(LatestRelease::None, LatestRelease::Found))
+    let (all, _) = release::parse_github_release_list_all(&text, repo).map_err(|_| None)?;
+    Ok(all)
 }
 
 /// The visitor's OS and CPU, as far as the browser says.

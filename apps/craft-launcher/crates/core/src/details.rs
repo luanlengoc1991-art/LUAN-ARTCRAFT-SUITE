@@ -47,13 +47,12 @@ const fn feature(title: &'static str, text: &'static str) -> Feature {
 
 /// Where the pictures live: one 1200 px wide, 8:5 JPEG per [`Shot`], at `<app>/<key>.jpg`.
 ///
-/// Pinned to a tag (`SCREENSHOTS_REV`) so that what a launcher fetches never changes under it, and
-/// so that a saved copy never goes stale. To change a picture, publish a new tag and bump the
-/// revision: older launchers keep working from the tag they know.
-pub const SCREENSHOTS_BASE: &str = "https://raw.githubusercontent.com/luanlengoc1991-art/craft-launcher-assets";
+/// LUAN-ARTCRAFT-SUITE: hosted inside the unified monorepo under `assets/launcher-screenshots/`,
+/// so no separate `craft-launcher-assets` repository is needed.
+pub const SCREENSHOTS_BASE: &str = "https://raw.githubusercontent.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/main/assets";
 
-/// The tag of the pictures repository the launcher reads. Also part of the saved copies' path.
-pub const SCREENSHOTS_REV: &str = "v1";
+/// The folder segment inside the unified repository (also part of the saved cache path).
+pub const SCREENSHOTS_REV: &str = "launcher-screenshots";
 
 /// The largest picture the launcher accepts. The real ones are 60 to 150 KB.
 pub const MAX_SCREENSHOT_BYTES: usize = 2 << 20;
@@ -448,7 +447,7 @@ mod tests {
         let page = AppDetails::by_id("photocraft").unwrap();
         assert_eq!(
             page.screenshot_url("demo").as_deref(),
-            Some("https://raw.githubusercontent.com/luanlengoc1991-art/craft-launcher-assets/v1/photocraft/demo.jpg")
+            Some("https://raw.githubusercontent.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/main/assets/launcher-screenshots/photocraft/demo.jpg")
         );
         for key in ["", "nope", "../vectorcraft/neon", "demo/../masks", "demo.jpg", "/etc/passwd", "demo?x=1", "demo#"] {
             assert_eq!(page.screenshot_url(key), None, "{key:?}");

@@ -677,7 +677,6 @@ fn links_open_the_right_pages() {
     // The footer's ArtCraft links and each card's own pages.
     let github = all_opened(&mut h, "GitHub");
     assert!(github.contains(&"https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE".to_string()), "{github:?}");
-    assert!(github.contains(&"https://github.com/luanlengoc1991-art/photocraft".to_string()), "{github:?}");
     let sites = all_opened(&mut h, "Website");
     assert!(sites.contains(&"https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE".to_string()), "{sites:?}");
     assert!(sites.contains(&"https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/tree/main/apps/photocraft".to_string()), "{sites:?}");
@@ -690,7 +689,7 @@ fn links_open_the_right_pages() {
     // The … menu.
     h.get_all_by_label("…").next().unwrap().click();
     h.run_steps(3);
-    assert_eq!(click_opens(&mut h, "All releases").as_deref(), Some("https://github.com/luanlengoc1991-art/photocraft/releases"));
+    assert_eq!(click_opens(&mut h, "All releases").as_deref(), Some("https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases"));
 }
 
 #[test]

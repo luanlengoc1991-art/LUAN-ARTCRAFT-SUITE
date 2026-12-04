@@ -74,8 +74,29 @@ fn installed_version(exe: &Path) -> Option<Version> {
 /// ArtCraft MCP's newest release, from github.com's pages (no API quota).
 pub fn latest_mcp(http: &Http) -> Result<Option<Release>, String> {
     let latest = format!("https://github.com/{SUITE_REPO}/releases/latest");
-    let Some(target) = http.redirect_target(&latest)? else { return Ok(None) };
-    let Some(tag) = target.rsplit_once("/releases/tag/").map(|(_, t)| t.trim_end_matches('/').to_string()) else { return Ok(None) };
+    let tag = match http.redirect_target(&latest)? {
+        Some(target) => target
+            .rsplit_once("/releases/tag/")
+            .map(|(_, t)| t.trim_end_matches('/').to_string())
+            .filter(|t| suite::mcp_version_from_tag(t).is_some()),
+        None => None,
+    };
+    let tag = match tag {
+        Some(t) => t,
+        None => {
+            // Fallback when `releases/latest` points to another component in the monorepo:
+            // scan releases.atom (also zero API quota) for the newest `artcraft-mcp-v*` tag.
+            let atom_url = format!("https://github.com/{SUITE_REPO}/releases.atom");
+            let Some(atom) = http.get_text(&atom_url)? else { return Ok(None) };
+            let best = release::tags_from_atom(&atom, SUITE_REPO)
+                .into_iter()
+                .filter_map(|t| suite::mcp_version_from_tag(&t).map(|v| (v, t)))
+                .max_by(|(a, _), (b, _)| version::compare(a, b))
+                .map(|(_, t)| t);
+            let Some(t) = best else { return Ok(None) };
+            t
+        }
+    };
     let Some(version) = suite::mcp_version_from_tag(&tag) else { return Ok(None) };
     let base = format!("{}{tag}/", release::download_prefix(SUITE_REPO));
     let sums_url = format!("{base}SHA256SUMS.txt");

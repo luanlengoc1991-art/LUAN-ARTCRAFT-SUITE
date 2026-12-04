@@ -164,7 +164,7 @@ impl NativeBackend {
             let answer = match feed.as_ref().map(|f| f.answer(app, now)) {
                 Some(FeedAnswer::Fresh(Some(r))) => Some((LatestRelease::Found(r), Origin::ArtCraftApi)),
                 Some(FeedAnswer::Fresh(None)) => Some((LatestRelease::None, Origin::ArtCraftApi)),
-                _ => self.source.as_ref().and_then(|s| s.cached(&feed_repo(feed.as_ref(), app), pre)).map(|l| (l, Origin::GitHub)),
+                _ => self.source.as_ref().and_then(|s| s.cached(&feed_repo(feed.as_ref(), app), app.tag_prefix, pre)).map(|l| (l, Origin::GitHub)),
             };
             if let Some((latest, from)) = answer {
                 if let LatestRelease::Found(r) = &latest {
@@ -774,10 +774,10 @@ fn latest_for(
         due
     };
     if due {
-        let answer = source.latest(&repo, pre);
+        let answer = source.latest(&repo, app.tag_prefix, pre);
         (Some(answer.latest), Origin::GitHub, Some(answer.source))
     } else {
-        (source.cached(&repo, pre), Origin::GitHub, None)
+        (source.cached(&repo, app.tag_prefix, pre), Origin::GitHub, None)
     }
 }
 
@@ -1091,11 +1091,11 @@ mod tests {
     struct CountingGitHub(AtomicUsize);
 
     impl ReleaseSource for CountingGitHub {
-        fn latest(&self, _repo: &str, _pre: bool) -> Answer {
+        fn latest(&self, _repo: &str, _tag_prefix: &str, _pre: bool) -> Answer {
             self.0.fetch_add(1, Ordering::SeqCst);
             Answer { latest: LatestRelease::None, source: Source::GitHubApi }
         }
-        fn cached(&self, _repo: &str, _pre: bool) -> Option<LatestRelease> {
+        fn cached(&self, _repo: &str, _tag_prefix: &str, _pre: bool) -> Option<LatestRelease> {
             None
         }
         fn rate_limited_until(&self) -> Option<i64> {
@@ -1189,7 +1189,7 @@ mod tests {
     fn feed() -> Feed {
         Feed::parse(
             r#"{"release_info": {"apps": {
-            "photocraft": {"repo": "luanlengoc1991-art/photocraft", "latest_release": {"tag": "v0.6.0"}, "app_last_fetched": "2026-10-09T13:00:00Z"}
+            "photocraft": {"repo": "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE", "latest_release": {"tag": "photocraft-v0.6.0"}, "app_last_fetched": "2026-10-09T13:00:00Z"}
         }}}"#,
         )
         .unwrap()
@@ -1244,7 +1244,7 @@ mod tests {
         let feed = feed().with_mirror("http://127.0.0.1:8787/");
         // Listed: found, even long after the sync.
         let (latest, _, _) = mirror_latest(photo, Some(&feed), NOW + 30 * 86_400);
-        assert!(matches!(latest, Some(LatestRelease::Found(ref r)) if r.tag == "v0.6.0"));
+        assert!(matches!(latest, Some(LatestRelease::Found(ref r)) if r.tag == "photocraft-v0.6.0"));
         // Not listed: no release (rather than asking GitHub).
         assert!(matches!(mirror_latest(word, Some(&feed), NOW).0, Some(LatestRelease::None)));
         // Not running: says so.
@@ -1266,7 +1266,7 @@ mod tests {
 
         // The feed vouches for PhotoCraft: GitHub isn't asked.
         let (latest, _, used) = latest_for(photo, Some(&feed), LOADED, &github, &shared, false, false, NOW);
-        assert!(matches!(latest, Some(LatestRelease::Found(ref r)) if r.tag == "v0.6.0"));
+        assert!(matches!(latest, Some(LatestRelease::Found(ref r)) if r.tag == "photocraft-v0.6.0"));
         assert_eq!(used, Some(Source::Feed));
         assert_eq!(github.0.load(Ordering::SeqCst), 0);
 
@@ -1373,12 +1373,12 @@ mod tests {
     fn a_check_that_finds_a_newer_release_ends_the_retry_offer() {
         struct Newer;
         impl ReleaseSource for Newer {
-            fn latest(&self, repo: &str, _prereleases: bool) -> crate::source::Answer {
-                let found = CraftApp::by_id(APP).is_some_and(|a| a.repo == repo);
+            fn latest(&self, repo: &str, tag_prefix: &str, _prereleases: bool) -> crate::source::Answer {
+                let found = CraftApp::by_id(APP).is_some_and(|a| a.repo == repo && a.tag_prefix == tag_prefix);
                 let latest = if found { LatestRelease::Found(release("0.6.0")) } else { LatestRelease::None };
                 crate::source::Answer { latest, source: Source::GitHubApi }
             }
-            fn cached(&self, _repo: &str, _prereleases: bool) -> Option<LatestRelease> {
+            fn cached(&self, _repo: &str, _tag_prefix: &str, _prereleases: bool) -> Option<LatestRelease> {
                 None
             }
             fn rate_limited_until(&self) -> Option<i64> {
