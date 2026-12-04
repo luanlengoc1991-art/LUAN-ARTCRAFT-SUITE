@@ -98,7 +98,11 @@ if ($Msi) {
   $env:DIST = $out
   Push-Location $dir
   try {
-    & $pwsh -NoProfile -ExecutionPolicy Bypass -File 'packaging\windows\package.ps1' -Arch $Arch -SkipBuild
+    $pkgArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'packaging\windows\package.ps1', '-Arch', $Arch, '-SkipBuild')
+    if (-not $env:CRAFT_FONTS_DIR -and (Select-String -Quiet -LiteralPath 'packaging\windows\package.ps1' -Pattern '\$BuiltWithoutCraftFonts')) {
+      $pkgArgs += '-BuiltWithoutCraftFonts'
+    }
+    & $pwsh @pkgArgs
     if ($LASTEXITCODE -ne 0) { throw "upstream package.ps1 failed for $($a.id) (exit $LASTEXITCODE)" }
   } finally { Pop-Location; Remove-Item Env:\DIST -ErrorAction SilentlyContinue }
   Get-ChildItem $out -Include *.msi, *.zip -Recurse | ForEach-Object { Write-Host "  $($_.Name)" -ForegroundColor Green }
