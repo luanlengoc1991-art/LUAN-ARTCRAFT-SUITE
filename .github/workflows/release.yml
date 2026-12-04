@@ -90,6 +90,22 @@ jobs:
       - name: Stamp version (build only, not committed)
         working-directory: apps/${{ matrix.app }}
         run: cargo run --locked -q -p xtask -- version set ${{ steps.v.outputs.version }}
+      - name: Fetch craft-i18n catalogs (when pinned)
+        shell: pwsh
+        run: |
+          $revFile = "apps/${{ matrix.app }}/craft-i18n.rev"
+          if (Test-Path $revFile) {
+            $rev = (Get-Content $revFile -Raw).Trim()
+            $dir = Join-Path $env:RUNNER_TEMP 'craft-i18n'
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+            git init $dir
+            git -C $dir remote add origin https://github.com/storytold/craft-i18n.git
+            git -C $dir fetch --depth 1 origin $rev
+            git -C $dir checkout FETCH_HEAD
+            "CRAFT_I18N_DIR=$dir" >> $env:GITHUB_ENV
+            "CRAFT_I18N_REQUIRED=1" >> $env:GITHUB_ENV
+            "Embedded craft-i18n@$rev from $dir"
+          }
       - name: Build + MSI
         shell: pwsh
         run: ./scripts/build-app.ps1 -App ${{ matrix.app }} -Arch x64 -Msi
