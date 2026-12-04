@@ -84,6 +84,8 @@ struct Shared {
     pictures_busy: Mutex<std::collections::HashSet<&'static str>>,
     /// LUAN-ARTCRAFT-SUITE: ArtCraft MCP's newest release, once a check has found it.
     mcp_latest: Mutex<Option<Release>>,
+    /// LUAN-ARTCRAFT-SUITE: ArtCraft Thumbnails' newest release, once a check has found it.
+    thumbs_latest: Mutex<Option<Release>>,
 }
 
 impl Shared {
@@ -141,6 +143,7 @@ impl NativeBackend {
             pictures_busy: Mutex::new(std::collections::HashSet::new()),
             last_check: Mutex::new(None),
             mcp_latest: Mutex::new(None),
+            thumbs_latest: Mutex::new(None),
         });
         if let Some(list) = crate::suite::cached_sync(&paths) {
             shared.emit(Event::SuiteSync(list));
@@ -212,9 +215,11 @@ impl NativeBackend {
             for app in &SUITE {
                 report_partial(app, &shared, &paths, platform, &options);
             }
-            // LUAN-ARTCRAFT-SUITE: ArtCraft MCP is looked at with the apps.
+            // LUAN-ARTCRAFT-SUITE: ArtCraft MCP & Thumbnails are looked at with the apps.
             let latest = shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
             shared.emit(Event::Mcp(crate::suite::state(latest)));
+            let thumbs_latest = shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            shared.emit(Event::Thumbs(crate::suite::thumbs_state(thumbs_latest)));
             shared.detecting.store(false, Ordering::SeqCst);
         });
     }
@@ -312,6 +317,20 @@ impl NativeBackend {
                 }
                 let latest = shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 shared.emit(Event::Mcp(crate::suite::state(latest)));
+                match crate::suite::latest_thumbs(&http) {
+                    Ok(found) => *shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner) = found,
+                    Err(e) => log::info!("ArtCraft Thumbnails release: {e}"),
+                }
+                let thumbs_latest = shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let mut thumbs = crate::suite::thumbs_state(thumbs_latest);
+                if thumbs.installed.is_some()
+                    && !thumbs.registered
+                    && let Some(dll) = crate::suite::thumbs_dll().filter(|p| p.is_file())
+                    && crate::suite::register_thumbs(&dll)
+                {
+                    thumbs = crate::suite::thumbs_state(thumbs.latest);
+                }
+                shared.emit(Event::Thumbs(thumbs));
             }
             {
                 let answered = shared.answered.lock().unwrap_or_else(PoisonError::into_inner);
@@ -515,6 +534,54 @@ impl NativeBackend {
             let latest = shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
             shared.emit(Event::Mcp(crate::suite::state(latest)));
             shared.emit(Event::JobFinished { app: MCP_ID.to_string(), result });
+        });
+    }
+
+    /// LUAN-ARTCRAFT-SUITE: installs or updates ArtCraft Thumbnails (job id `THUMBS_ID`).
+    fn install_thumbs(&self) {
+        use artcraft_launcher_core::suite::THUMBS_ID;
+        let stop = Arc::new(Stop::default());
+        {
+            let mut jobs = self.shared.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            if jobs.contains_key(THUMBS_ID) || self.shared.restarting.load(Ordering::SeqCst) {
+                return;
+            }
+            jobs.insert(THUMBS_ID.to_string(), stop.clone());
+        }
+        let (shared, paths, http) = (self.shared.clone(), self.paths.clone(), self.http.clone());
+        std::thread::spawn(move || {
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut phase = |p: JobPhase| {
+                if matches!(p, JobPhase::Downloading { done, total } if done != total && done != 0) && last_emit.elapsed() < Duration::from_millis(50)
+                {
+                    return;
+                }
+                last_emit = Instant::now();
+                shared.emit(Event::Progress { app: THUMBS_ID.to_string(), phase: p });
+            };
+            phase(JobPhase::Downloading { done: 0, total: 0 });
+            let result = match http.as_ref() {
+                None => Err("secure connections aren't available on this system".to_string()),
+                Some(http) => {
+                    let known = shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    let latest = match known {
+                        Some(r) => Ok(Some(r)),
+                        None => crate::suite::latest_thumbs(http),
+                    };
+                    match latest {
+                        Ok(Some(release)) => {
+                            *shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(release.clone());
+                            crate::suite::install_thumbs(&release, http, &paths, &stop, &mut phase)
+                        }
+                        Ok(None) => Err("ArtCraft Thumbnails has no published release yet".to_string()),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            shared.jobs.lock().unwrap_or_else(PoisonError::into_inner).remove(THUMBS_ID);
+            let latest = shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            shared.emit(Event::Thumbs(crate::suite::thumbs_state(latest)));
+            shared.emit(Event::JobFinished { app: THUMBS_ID.to_string(), result });
         });
     }
 
@@ -1024,6 +1091,7 @@ impl Backend for NativeBackend {
             }
             Command::UpdateLauncher => self.update_launcher(),
             Command::InstallMcp => self.install_mcp(),
+            Command::InstallThumbs => self.install_thumbs(),
             Command::FetchScreenshots { app } => self.fetch_screenshots(&app),
             Command::Configure(options) => {
                 let changed_pre = {
@@ -1127,6 +1195,7 @@ mod tests {
             feed_throttle: Mutex::new(FeedThrottle::new()),
             pictures_busy: Mutex::new(std::collections::HashSet::new()),
             mcp_latest: Mutex::new(None),
+            thumbs_latest: Mutex::new(None),
         }
     }
 

@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use artcraft_launcher_core::protocol::JobPhase;
 use artcraft_launcher_core::release::{self, Asset, Release};
-use artcraft_launcher_core::suite::{self, MCP_ASSET, MCP_NAME, MCP_SERVER, McpState, SUITE_REPO, SuiteSync};
+use artcraft_launcher_core::suite::{
+    self, MCP_ASSET, MCP_NAME, MCP_SERVER, McpState, SUITE_REPO, SuiteSync, THUMBS_ASSET, THUMBS_NAME, ThumbsState,
+};
 use artcraft_launcher_core::version::{self, Version};
 use serde_json::{Value, json};
 
@@ -60,6 +62,133 @@ pub fn mcp_exe() -> Option<PathBuf> {
         return None;
     }
     dirs::data_local_dir().map(|d| d.join("Programs").join(MCP_NAME).join("artcraft-mcp.exe"))
+}
+
+/// Where ArtCraft Thumbnails is installed (whether or not it is there yet). `None` where it isn't built.
+pub fn thumbs_dll() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    dirs::data_local_dir().map(|d| d.join("Programs").join(THUMBS_NAME).join("artcraft-thumbs.dll"))
+}
+
+/// Installed version and HKCU registration status of `artcraft-thumbs.dll`.
+fn thumbs_installed_info(dll: &Path) -> (Option<Version>, bool) {
+    if !dll.is_file() {
+        return (None, false);
+    }
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let registered = hkcu
+            .open_subkey(r"Software\Classes\CLSID\{DBC0383E-886F-4B5F-B407-AFEA2F1DF2E0}\InprocServer32")
+            .and_then(|k| k.get_value::<String, _>(""))
+            .is_ok_and(|p| same_path(&p, dll));
+        let recorded = hkcu
+            .open_subkey(r"Software\ArtCraft\Thumbnails")
+            .and_then(|k| k.get_value::<String, _>("Version"))
+            .ok()
+            .and_then(|s| version::parse(&s));
+        // An existing DLL from before DllRegisterServer recorded Version (0.2.0) upgrades cleanly.
+        let ver = recorded.or_else(|| version::parse("0.2.0"));
+        (ver, registered)
+    }
+    #[cfg(not(windows))]
+    {
+        (None, false)
+    }
+}
+
+/// ArtCraft Thumbnails' newest release, from github.com's `releases.atom` (zero API quota).
+pub fn latest_thumbs(http: &Http) -> Result<Option<Release>, String> {
+    let atom_url = format!("https://github.com/{SUITE_REPO}/releases.atom");
+    let Some(atom) = http.get_text(&atom_url)? else { return Ok(None) };
+    let best = release::tags_from_atom(&atom, SUITE_REPO)
+        .into_iter()
+        .filter_map(|t| suite::thumbs_version_from_tag(&t).map(|v| (v, t)))
+        .max_by(|(a, _), (b, _)| version::compare(a, b));
+    let Some((version, tag)) = best else { return Ok(None) };
+    let base = format!("{}{tag}/", release::download_prefix(SUITE_REPO));
+    let sums_url = format!("{base}SHA256SUMS.txt");
+    let Some(sums) = http.get_text(&sums_url)? else { return Ok(None) };
+    let Some((sha, _)) = release::parse_sha256sums(&sums).into_iter().find(|(_, n)| n == THUMBS_ASSET) else { return Ok(None) };
+    Ok(Some(Release {
+        name: format!("{THUMBS_NAME} {version}"),
+        html_url: format!("https://github.com/{SUITE_REPO}/releases/tag/{tag}"),
+        version: Some(version),
+        tag,
+        assets: vec![
+            Asset { name: THUMBS_ASSET.into(), size: 0, url: format!("{base}{THUMBS_ASSET}"), sha256: Some(sha) },
+            Asset { name: "SHA256SUMS.txt".into(), size: 0, url: sums_url, sha256: None },
+        ],
+        ..Release::default()
+    }))
+}
+
+/// ArtCraft Thumbnails on this computer now, with `latest` as the newest release.
+pub fn thumbs_state(latest: Option<Release>) -> ThumbsState {
+    let Some(dll) = thumbs_dll() else { return ThumbsState::default() };
+    let (installed, registered) = thumbs_installed_info(&dll);
+    if installed.is_none() {
+        return ThumbsState { supported: true, latest, ..ThumbsState::default() };
+    }
+    let installed_at = std::fs::metadata(&dll)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
+    ThumbsState { supported: true, installed, latest, registered, installed_at }
+}
+
+/// Registers `dll` for the current user (HKCU, zero UAC prompt) via its `DllRegisterServer`.
+pub fn register_thumbs(dll: &Path) -> bool {
+    if !cfg!(windows) || !dll.is_file() {
+        return false;
+    }
+    match crate::process::run("regsvr32.exe", &["/s", &dll.to_string_lossy()], Duration::from_secs(30)) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("regsvr32 /s {}: {e}", dll.display());
+            false
+        }
+    }
+}
+
+/// Downloads and verifies `release`, swaps `artcraft-thumbs.dll` in (renaming any copy Explorer
+/// holds open), and registers all 13 Craft apps' extensions in HKCU.
+pub fn install_thumbs(release: &Release, http: &Http, paths: &Paths, stop: &Stop, phase: &mut dyn FnMut(JobPhase)) -> Result<String, String> {
+    let dll = thumbs_dll().ok_or("ArtCraft Thumbnails is built for Windows only")?;
+    let asset = release.assets.iter().find(|a| a.name == THUMBS_ASSET).ok_or("the release has no ArtCraft-Thumbs.dll")?;
+    let mut job = Job { http, paths, stop, phase };
+    let file = install::download(release, asset, &mut job)?;
+    phase(JobPhase::Installing);
+    let dir = dll.parent().ok_or("no install folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("couldn't create {} ({e})", dir.display()))?;
+    let updating = dll.exists();
+    if updating {
+        // Explorer / dllhost.exe may still have the old DLL loaded: rename it out of the way.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with("artcraft-thumbs.dll.old") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let mut old = dll.with_extension("dll.old");
+        if old.exists() {
+            old = dll.with_extension(format!("dll.old-{}", crate::now()));
+        }
+        std::fs::rename(&dll, &old).map_err(|e| format!("couldn't replace {} ({e})", dll.display()))?;
+    }
+    std::fs::copy(&file, &dll).map_err(|e| format!("couldn't install {} ({e})", dll.display()))?;
+    let _ = std::fs::remove_file(&file);
+    if !register_thumbs(&dll) {
+        return Err(format!("{THUMBS_NAME} was copied but registration failed ({})", dll.display()));
+    }
+    let v = release.version_label();
+    Ok(if updating { format!("{THUMBS_NAME} updated to {v}") } else { format!("{THUMBS_NAME} installed: {v}") })
 }
 
 /// The version of the copy at `exe` (`artcraft-mcp 0.1.0`).

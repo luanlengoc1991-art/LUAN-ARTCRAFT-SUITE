@@ -159,6 +159,12 @@ pub struct LauncherUi {
     pub(crate) mcp_job: Option<JobPhase>,
     /// The ArtCraft MCP version last installed by itself this session.
     pub(crate) mcp_attempted: Option<String>,
+    /// ArtCraft Thumbnails on this computer.
+    pub(crate) thumbs: Option<artcraft_launcher_core::suite::ThumbsState>,
+    /// ArtCraft Thumbnails' install, while it runs.
+    pub(crate) thumbs_job: Option<JobPhase>,
+    /// The ArtCraft Thumbnails version last installed by itself this session.
+    pub(crate) thumbs_attempted: Option<String>,
     /// Jobs the launcher started by itself; each ends with a notification.
     pub(crate) auto_jobs: std::collections::BTreeSet<String>,
     /// What those jobs did, waiting to be notified.
@@ -230,6 +236,9 @@ impl LauncherUi {
             mcp: None,
             mcp_job: None,
             mcp_attempted: None,
+            thumbs: None,
+            thumbs_job: None,
+            thumbs_attempted: None,
             auto_jobs: std::collections::BTreeSet::new(),
             done_notices: Vec::new(),
             utc_offset: 0,
@@ -261,13 +270,14 @@ impl LauncherUi {
     /// so the badge matches the Updates list.
     pub fn update_count(&self) -> usize {
         let mcp = self.mcp.as_ref().is_some_and(|m| m.update_available());
-        self.entries.iter().filter(|e| self.in_filter(e, Filter::Updates)).count() + usize::from(mcp)
+        let thumbs = self.thumbs.as_ref().is_some_and(|t| t.update_available());
+        self.entries.iter().filter(|e| self.in_filter(e, Filter::Updates)).count() + usize::from(mcp) + usize::from(thumbs)
     }
 
     /// Something is downloading or installing, the launcher's own update included: quitting now
     /// would cut it short.
     pub fn busy(&self) -> bool {
-        self.launcher_job.is_some() || self.mcp_job.is_some() || self.entries.iter().any(|e| e.job.is_some())
+        self.launcher_job.is_some() || self.mcp_job.is_some() || self.thumbs_job.is_some() || self.entries.iter().any(|e| e.job.is_some())
     }
 
     /// Looks for updates now (the tray's "Check for Updates").
@@ -385,8 +395,16 @@ impl LauncherUi {
                 self.mcp = Some(state);
                 true
             }
+            Event::Thumbs(state) => {
+                self.thumbs = Some(state);
+                true
+            }
             Event::Progress { app, phase } if app == artcraft_launcher_core::suite::MCP_ID => {
                 self.mcp_job = Some(phase);
+                false
+            }
+            Event::Progress { app, phase } if app == artcraft_launcher_core::suite::THUMBS_ID => {
+                self.thumbs_job = Some(phase);
                 false
             }
             Event::Progress { app, phase } => {
@@ -425,6 +443,9 @@ impl LauncherUi {
                 self.auto_job_finished(&app, &result);
                 if app == artcraft_launcher_core::suite::MCP_ID {
                     self.mcp_job = None;
+                }
+                if app == artcraft_launcher_core::suite::THUMBS_ID {
+                    self.thumbs_job = None;
                 }
                 let launcher = app == artcraft_launcher_core::catalog::LAUNCHER_ID;
                 // What the job was doing when it ended says what a cancellation called off.

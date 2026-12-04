@@ -54,6 +54,10 @@ pub enum Command {
     /// LUAN-ARTCRAFT-SUITE: install or update ArtCraft MCP and register it with Claude Code and
     /// Cursor. Progress and the result arrive under the job id [`crate::suite::MCP_ID`].
     InstallMcp,
+    /// LUAN-ARTCRAFT-SUITE: install or update ArtCraft Thumbnails (Windows Explorer shell
+    /// extension) and register it for all 13 Craft apps. Progress and the result arrive under the
+    /// job id [`crate::suite::THUMBS_ID`].
+    InstallThumbs,
 }
 
 /// Settings the backend needs.
@@ -207,6 +211,8 @@ pub enum Event {
     SuiteSync(crate::suite::SuiteSync),
     /// LUAN-ARTCRAFT-SUITE: ArtCraft MCP on this computer, and its newest release.
     Mcp(crate::suite::McpState),
+    /// LUAN-ARTCRAFT-SUITE: ArtCraft Thumbnails on this computer, and its newest release.
+    Thumbs(crate::suite::ThumbsState),
     CheckStarted,
     CheckFinished {
         /// Unix seconds.

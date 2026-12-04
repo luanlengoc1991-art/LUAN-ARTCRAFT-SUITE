@@ -69,6 +69,10 @@ impl Zip {
         self.entries.contains_key(name)
     }
 
+    pub fn find_name(&self, pred: impl Fn(&str) -> bool) -> Option<&str> {
+        self.entries.keys().map(String::as_str).find(|k| pred(k))
+    }
+
     /// An entry's bytes (at most [`MAX_ENTRY`]).
     pub fn read(&self, src: &mut dyn Source, name: &str) -> Option<Vec<u8>> {
         let e = self.entries.get(name)?;

@@ -1,5 +1,5 @@
 {
-  "$comment": "Every computer with ArtCraft Launcher installs these apps (and ArtCraft MCP) by itself, then keeps them updated. Edit, push to main, and every launcher follows within minutes. Removing an app here never uninstalls it anywhere.",
+  "$comment": "Every computer with ArtCraft Launcher installs these apps, ArtCraft MCP, and ArtCraft Thumbnails by itself, then keeps them updated. Edit, push to main, and every launcher follows within minutes. Removing an app here never uninstalls it anywhere.",
   "apps": [
     "photocraft",
     "vectorcraft",
@@ -10,5 +10,6 @@
     "cadcraft",
     "gridcraft"
   ],
-  "mcp": true
+  "mcp": true,
+  "thumbs": true
 }

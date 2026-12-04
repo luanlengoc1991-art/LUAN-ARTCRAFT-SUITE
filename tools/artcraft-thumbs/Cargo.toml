@@ -1,9 +1,9 @@
 [package]
 name = "artcraft-thumbs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
-description = "Windows Explorer thumbnails for ArtCraft documents, badged with the app's icon."
+description = "Windows Explorer thumbnails for all ArtCraft documents, badged with each Craft app's own icon."
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -17,7 +17,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
-# PDF pages, rendered by the same hayro PdfCraft uses (with its hardening patches, see below).
+serde_json = "1"
+# PDF and Illustrator (.ai) pages, rendered by the same hardened hayro PdfCraft uses.
 hayro = "0.7.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -26,19 +27,21 @@ windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_LibraryLoader",
   "Win32_System_Registry",
+  "Win32_System_SystemServices",
   "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-# PdfCraft's patched hayro (apps/pdfcraft/vendor/README.md): caps that keep hostile PDFs from
+# PdfCraft's hardened hayro (vendored in vendor/git/pdfcraft-*): caps that keep hostile PDFs from
 # hanging or exhausting memory, which a thumbnail handler needs as much as the app.
 [patch.crates-io]
-hayro = { path = "../../apps/pdfcraft/vendor/hayro" }
-hayro-interpret = { path = "../../apps/pdfcraft/vendor/hayro-interpret" }
-hayro-syntax = { path = "../../apps/pdfcraft/vendor/hayro-syntax" }
-hayro-jbig2 = { path = "../../apps/pdfcraft/vendor/hayro-jbig2" }
+hayro = { path = "../../vendor/git/pdfcraft-b5467d93a0ff/hayro-0.7.1" }
+hayro-interpret = { path = "../../vendor/git/pdfcraft-b5467d93a0ff/hayro-interpret-0.7.0" }
+hayro-syntax = { path = "../../vendor/git/pdfcraft-b5467d93a0ff/hayro-syntax-0.7.2" }
+hayro-jbig2 = { path = "../../vendor/git/pdfcraft-b5467d93a0ff/hayro-jbig2-0.3.0" }
 
 [profile.release]
 opt-level = 3

@@ -1,11 +1,16 @@
-//! Office Open XML packages (`.docx`, `.xlsx` and their macro/template flavours).
+//! Office Open XML (`.docx`, `.xlsx`, `.pptx` and their macro/template flavours), DeckCraft
+//! `.deckcraft` packages, and XMP previews inside `.idml` / `.indd` documents.
 //!
-//! - The package thumbnail (ECMA-376 Part 2 §8.5): the part the root relationship of type
-//!   `.../metadata/thumbnail` names. WordCraft writes the first page there; Office writes one
-//!   when asked to.
-//! - Without one, a workbook shows its first worksheet's cells ([`Sheet`]), from the cached
-//!   values in the file (formulas are not evaluated).
+//! - Package thumbnail (ECMA-376 Part 2 §8.5): the part named by root relationship
+//!   `.../metadata/thumbnail` (WordCraft, Office).
+//! - Fallbacks when a package carries no embedded image:
+//!   - Workbooks (`.xlsx`): first worksheet's cells ([`Sheet`]).
+//!   - Word documents (`.docx`): first page's paragraphs ([`DocumentPage`]).
+//!   - Presentations (`.pptx`, `.deckcraft`): first slide's title & body lines ([`SlideCard`]).
 
+use serde_json::Value;
+
+use super::json::base64_decode;
 use super::zip::Zip;
 use super::{Source, find};
 
@@ -21,6 +26,19 @@ pub struct Sheet {
     pub cells: Vec<Vec<String>>,
 }
 
+/// First-page text lines of a Word document without an embedded thumbnail.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DocumentPage {
+    pub lines: Vec<String>,
+}
+
+/// First-slide title and body text of a `.pptx` or `.deckcraft` without an embedded thumbnail.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlideCard {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
 /// The package thumbnail (PNG, JPEG or BMP bytes).
 pub fn thumbnail(src: &mut dyn Source, z: &Zip) -> Option<Vec<u8>> {
     let rels = z.read(src, "_rels/.rels")?;
@@ -33,6 +51,119 @@ pub fn thumbnail(src: &mut dyn Source, z: &Zip) -> Option<Vec<u8>> {
     let is_image =
         img.starts_with(b"\x89PNG") || img.starts_with(&[0xff, 0xd8]) || img.starts_with(b"BM");
     is_image.then_some(img)
+}
+
+/// Extracts an embedded XMP `<xmpGImg:image>` base64 JPEG from raw XML/XMP bytes (used by `.idml`
+/// `META-INF/metadata.xml` and `.indd` files).
+pub fn xmp_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    const OPEN: &[u8] = b"<xmpGImg:image>";
+    const CLOSE: &[u8] = b"</xmpGImg:image>";
+    let start = find(bytes, OPEN)? + OPEN.len();
+    let rest = bytes.get(start..)?;
+    let end = find(rest, CLOSE)?;
+    let raw = rest.get(..end)?;
+    // XMP escapes newlines as `&#xA;` inside base64 blocks.
+    let text = String::from_utf8_lossy(raw)
+        .replace("&#xA;", "")
+        .replace("&#xD;", "")
+        .replace("&#10;", "")
+        .replace("&#13;", "");
+    let decoded = base64_decode(text.as_bytes())?;
+    let is_img = decoded.starts_with(&[0xFF, 0xD8])
+        || decoded.starts_with(b"\x89PNG")
+        || decoded.starts_with(b"BM");
+    is_img.then_some(decoded)
+}
+
+/// First paragraphs of a `.docx` (`word/document.xml`) for rendering a page preview when no
+/// package thumbnail was saved.
+pub fn document_page(src: &mut dyn Source, z: &Zip) -> Option<DocumentPage> {
+    let xml = z.read(src, "word/document.xml")?;
+    let xml = String::from_utf8_lossy(&xml);
+    let mut lines = Vec::new();
+    for (_, body) in elements_with_body(&xml, "p") {
+        let text = texts(body).trim().to_string();
+        if text.is_empty() {
+            if !lines.is_empty() && lines.last().is_some_and(|l: &String| !l.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        lines.push(text.chars().take(120).collect());
+        if lines.len() >= 22 {
+            break;
+        }
+    }
+    (!lines.is_empty()).then_some(DocumentPage { lines })
+}
+
+/// First slide text of a `.pptx` (`ppt/slides/slide1.xml`).
+pub fn pptx_slide(src: &mut dyn Source, z: &Zip) -> Option<SlideCard> {
+    let path = if z.has("ppt/slides/slide1.xml") {
+        "ppt/slides/slide1.xml"
+    } else {
+        z.find_name(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))?
+    };
+    let xml = z.read(src, path)?;
+    let xml = String::from_utf8_lossy(&xml);
+    let mut all = Vec::new();
+    for (_, body) in elements_with_body(&xml, "p") {
+        let text = texts(body).trim().to_string();
+        if !text.is_empty() {
+            all.push(text.chars().take(120).collect::<String>());
+            if all.len() >= 10 {
+                break;
+            }
+        }
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let title = all.remove(0);
+    Some(SlideCard { title, lines: all })
+}
+
+/// First slide text of a native `.deckcraft` (`presentation.json`).
+pub fn deckcraft_slide(src: &mut dyn Source, z: &Zip) -> Option<SlideCard> {
+    let bytes = z.read(src, "presentation.json")?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let slide = v.get("presentation")?.get("slides")?.as_array()?.first()?;
+    let shapes = slide.get("shapes")?.as_array()?;
+    let mut all = Vec::new();
+    for sh in shapes.iter().take(32) {
+        let Some(paras) = sh
+            .get("text")
+            .and_then(|t| t.get("paragraphs"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for p in paras {
+            let mut line = String::new();
+            if let Some(runs) = p.get("runs").and_then(Value::as_array) {
+                for r in runs {
+                    if let Some(t) = r.get("text").and_then(Value::as_str) {
+                        line.push_str(t);
+                    }
+                }
+            }
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                all.push(trimmed.chars().take(120).collect::<String>());
+                if all.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        if all.len() >= 10 {
+            break;
+        }
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let title = all.remove(0);
+    Some(SlideCard { title, lines: all })
 }
 
 /// The first worksheet's top-left cells; `None` when the workbook can't be read.
@@ -220,6 +351,7 @@ fn attr<'a>(start: &'a str, name: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::json::b64;
     use super::super::zip::build;
     use super::*;
 
@@ -249,6 +381,56 @@ mod tests {
         let mut src = z.as_slice();
         let zip = Zip::open(&mut src).unwrap();
         assert_eq!(thumbnail(&mut src, &zip), None);
+    }
+
+    #[test]
+    fn extracts_docx_page_pptx_slide_deckcraft_slide_and_xmp_jpeg() {
+        let doc = build(
+            &[(
+                "word/document.xml",
+                b"<w:document><w:body><w:p><w:r><w:t>Hello World</w:t></w:r></w:p></w:body></w:document>",
+            )],
+            true,
+        );
+        let mut src = doc.as_slice();
+        let zip = Zip::open(&mut src).unwrap();
+        assert_eq!(
+            document_page(&mut src, &zip).unwrap().lines,
+            vec!["Hello World"]
+        );
+
+        let pptx = build(
+            &[
+                ("ppt/presentation.xml", b"<p:presentation/>"),
+                (
+                    "ppt/slides/slide1.xml",
+                    b"<p:sld><a:p><a:r><a:t>Q4 Plan</a:t></a:r></a:p><a:p><a:r><a:t>Launch</a:t></a:r></a:p></p:sld>",
+                ),
+            ],
+            true,
+        );
+        let mut src = pptx.as_slice();
+        let zip = Zip::open(&mut src).unwrap();
+        let card = pptx_slide(&mut src, &zip).unwrap();
+        assert_eq!(card.title, "Q4 Plan");
+        assert_eq!(card.lines, vec!["Launch"]);
+
+        let deck = build(
+            &[(
+                "presentation.json",
+                br#"{"format":"deckcraft","presentation":{"slides":[{"shapes":[{"text":{"paragraphs":[{"runs":[{"text":"Deck Title"}]},{"runs":[{"text":"Bullet 1"}]}]}}]}]}}"#,
+            )],
+            true,
+        );
+        let mut src = deck.as_slice();
+        let zip = Zip::open(&mut src).unwrap();
+        let card = deckcraft_slide(&mut src, &zip).unwrap();
+        assert_eq!(card.title, "Deck Title");
+        assert_eq!(card.lines, vec!["Bullet 1"]);
+
+        let jpg = b"\xFF\xD8\xFF\xE0fakejpeg";
+        let xmp = format!("<x:xmpmeta><xmpGImg:image>{}&#xA;</xmpGImg:image></x:xmpmeta>", b64(jpg));
+        assert_eq!(xmp_thumbnail(xmp.as_bytes()), Some(jpg.to_vec()));
     }
 
     #[test]

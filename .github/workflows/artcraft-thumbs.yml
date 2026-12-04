@@ -1,9 +1,9 @@
-# ArtCraft Thumbnails (tools/artcraft-thumbs): Explorer thumbnails for the eight ArtCraft apps' files.
+# ArtCraft Thumbnails (tools/artcraft-thumbs): Explorer thumbnails for ALL 13 ArtCraft apps.
 # Push to main that changes it -> test, build for Windows x64, publish:
 #   - artcraft-thumbs-v<version> (versioned, never marked latest: "latest" is ArtCraft MCP's link)
 #   - the rolling release `artcraft-thumbs`, whose asset ArtCraft-Thumbs.dll is replaced each time:
 #     https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/releases/download/artcraft-thumbs/ArtCraft-Thumbs.dll
-# scripts/install-thumbs.ps1 downloads from that link.
+# ArtCraft Launcher and scripts/install-thumbs.ps1 keep every machine updated automatically.
 name: ArtCraft Thumbnails
 
 on:
@@ -50,7 +50,7 @@ jobs:
           Pop-Location
           $assets = Get-ChildItem $out -File | ForEach-Object FullName
           $day = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, 'SE Asia Standard Time').ToString('dd/MM/yyyy')
-          $notes = "ArtCraft Thumbnails ${v}: Windows Explorer thumbnails for the files of the eight ArtCraft apps, with the app's icon in the corner.`n`nInstall: run scripts/install-thumbs.ps1.`n`nBuilt from $env:GITHUB_SHA."
+          $notes = "ArtCraft Thumbnails ${v}: Windows Explorer content preview thumbnails for all 13 ArtCraft apps (.pcraft, .psd, .psb, .vectorcraft, .ai, .fcproj, .ecproj, .pdf, .docx, .xlsx, .dwg, .dxf, .deckcraft, .pptx, .designcraft, .idml, .indd, .figcraft, .fig, .sketch, .scraft, .dng/.cr2/.cr3/.nef/.arw/.raf…), badged with ONLY each Craft app's official icon.`n`nInstalled & updated automatically by ArtCraft Launcher (or run scripts/install-thumbs.ps1).`n`nBuilt from $env:GITHUB_SHA."
           $tag = "artcraft-thumbs-v$v"
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { gh release upload $tag @assets --clobber }

@@ -43,7 +43,7 @@ pub fn dwg_preview(src: &mut dyn Source) -> Option<Vec<u8>> {
     let count = usize::from(*head.get(20)?);
     let descriptors = read_vec(src, seeker + 21, count * 9)?;
     let mut found: Option<(u8, u64, usize)> = None;
-    for d in descriptors.chunks_exact(9) {
+    for d in descriptors.as_chunks::<9>().0 {
         let code = d[0];
         let start = u64::from(u32::from_le_bytes(d.get(1..5)?.try_into().ok()?));
         let size = u32::from_le_bytes(d.get(5..9)?.try_into().ok()?) as usize;

@@ -198,6 +198,7 @@ impl LauncherUi {
         }
         self.announcements(ui);
         self.mcp_bar(ui);
+        self.thumbs_bar(ui);
         ui.horizontal(|ui| {
             let updates = self.count(Filter::Updates);
             let mut filters = vec![

@@ -1,15 +1,14 @@
-//! LUAN-ARTCRAFT-SUITE: the same apps and ArtCraft MCP on every one of the owner's computers.
+//! LUAN-ARTCRAFT-SUITE: the same apps, ArtCraft MCP and ArtCraft Thumbnails on every machine.
 //!
 //! - The suite list (`config/suite-sync.json` in the suite repo) names the apps every computer
 //!   keeps: each one missing here is installed once it is known not to be installed.
-//! - ArtCraft MCP gets a bar above the apps: its version, whether Claude Code and Cursor have it,
-//!   and Install / Update. It installs by itself when the list asks for it and updates with
-//!   automatic updates.
+//! - ArtCraft MCP and ArtCraft Thumbnails each get a compact bar above the apps and install /
+//!   update automatically so every machine stays in sync.
 //! - Whatever the launcher installs or updates by itself ends with a system notification.
 
 use artcraft_launcher_core::protocol::{Command, JobPhase};
 use artcraft_launcher_core::status::AppStatus;
-use artcraft_launcher_core::suite::{MCP_ID, MCP_NAME};
+use artcraft_launcher_core::suite::{MCP_ID, MCP_NAME, THUMBS_ID, THUMBS_NAME};
 use egui::{RichText, Ui};
 
 use crate::app::{Host, LauncherUi};
@@ -18,7 +17,7 @@ use crate::theme::{self, Tokens};
 use crate::widgets::{self, Kind};
 
 impl LauncherUi {
-    /// Installs the listed apps this computer lacks, and keeps ArtCraft MCP installed and current.
+    /// Installs the listed apps this computer lacks, and keeps ArtCraft MCP & Thumbnails current.
     pub(crate) fn sync_suite(&mut self) {
         if !self.caps.manage_apps {
             return;
@@ -45,20 +44,37 @@ impl LauncherUi {
                 self.send(Command::Install { app: id });
             }
         }
-        let Some(mcp) = &self.mcp else { return };
-        if !mcp.supported || self.mcp_job.is_some() {
-            return;
-        }
-        let listed = self.settings.sync_suite && self.suite_sync.as_ref().is_some_and(|s| s.mcp);
-        let wanted = (mcp.installed.is_none() && listed) || (mcp.update_available() && self.settings.auto_update);
-        if let Some(v) = mcp.latest.as_ref().map(|r| r.version_label())
-            && wanted
-            && self.mcp_attempted.as_ref() != Some(&v)
+        if let Some(mcp) = self.mcp.clone()
+            && mcp.supported
+            && self.mcp_job.is_none()
         {
-            log::info!("suite sync: installing {MCP_NAME} {v}");
-            self.mcp_attempted = Some(v);
-            self.auto_jobs.insert(MCP_ID.to_string());
-            self.send(Command::InstallMcp);
+            let listed = self.settings.sync_suite && self.suite_sync.as_ref().is_some_and(|s| s.mcp);
+            let wanted = (mcp.installed.is_none() && listed) || (mcp.update_available() && self.settings.auto_update);
+            if let Some(v) = mcp.latest.as_ref().map(|r| r.version_label())
+                && wanted
+                && self.mcp_attempted.as_ref() != Some(&v)
+            {
+                log::info!("suite sync: installing {MCP_NAME} {v}");
+                self.mcp_attempted = Some(v);
+                self.auto_jobs.insert(MCP_ID.to_string());
+                self.send(Command::InstallMcp);
+            }
+        }
+        if let Some(thumbs) = self.thumbs.clone()
+            && thumbs.supported
+            && self.thumbs_job.is_none()
+        {
+            let listed = self.settings.sync_suite && self.suite_sync.as_ref().is_some_and(|s| s.thumbs);
+            let wanted = (thumbs.installed.is_none() && listed) || (thumbs.update_available() && self.settings.auto_update);
+            if let Some(v) = thumbs.latest.as_ref().map(|r| r.version_label())
+                && wanted
+                && self.thumbs_attempted.as_ref() != Some(&v)
+            {
+                log::info!("suite sync: installing {THUMBS_NAME} {v}");
+                self.thumbs_attempted = Some(v);
+                self.auto_jobs.insert(THUMBS_ID.to_string());
+                self.send(Command::InstallThumbs);
+            }
         }
     }
 
@@ -119,20 +135,7 @@ impl LauncherUi {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(phase) = self.mcp_job {
-                        let (fraction, caption) = match phase {
-                            JobPhase::Downloading { done, total } if total > 0 => (
-                                Some(done as f32 / total as f32),
-                                fmt(
-                                    tl!("Downloading {done} of {total}"),
-                                    &[("done", &widgets::human_bytes(done)), ("total", &widgets::human_bytes(total))],
-                                ),
-                            ),
-                            JobPhase::Downloading { .. } | JobPhase::Reconnecting { .. } => (None, tl!("Downloading…").to_string()),
-                            JobPhase::Verifying => (None, tl!("Verifying…").to_string()),
-                            JobPhase::Waiting => (None, tl!("Waiting for other installs…").to_string()),
-                            JobPhase::Installing | JobPhase::Removing => (None, tl!("Installing…").to_string()),
-                        };
-                        widgets::progress(ui, fraction, &caption, t.accent, 200.0);
+                        draw_job_progress(ui, phase, &t);
                         return;
                     }
                     let action = match (&mcp.installed, &mcp.latest) {
@@ -154,4 +157,65 @@ impl LauncherUi {
         });
         ui.add_space(8.0);
     }
+
+    /// ArtCraft Thumbnails' bar above the apps (Windows, where it is built).
+    pub(crate) fn thumbs_bar(&mut self, ui: &mut Ui) {
+        let Some(thumbs) = self.thumbs.clone() else { return };
+        if !thumbs.supported || !self.caps.manage_apps {
+            return;
+        }
+        let t = Tokens::get(ui.ctx());
+        let update = thumbs.update_available();
+        egui::Frame::new().fill(t.sunken).stroke(t.hairline()).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::tag(ui, "PREVIEW", t.invert_bg, t.invert_fg);
+                ui.add_space(4.0);
+                ui.label(RichText::new(THUMBS_NAME).family(theme::semibold()).color(t.ink_strong));
+                let version = match (&thumbs.installed, thumbs.installed_at) {
+                    (Some(v), Some(at)) => format!("{v} · {}", crate::views::date_text(at + self.utc_offset)),
+                    (Some(v), None) => v.to_string(),
+                    (None, _) => tl!("Not installed").to_string(),
+                };
+                widgets::badge(ui, &version, if update { t.warn } else { t.muted });
+                if thumbs.installed.is_some() {
+                    widgets::badge(ui, "Explorer", if thumbs.registered { t.good } else { t.warn });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(phase) = self.thumbs_job {
+                        draw_job_progress(ui, phase, &t);
+                        return;
+                    }
+                    let action = match (&thumbs.installed, &thumbs.latest) {
+                        (None, Some(_)) => Some(tl!("Install")),
+                        (Some(_), Some(_)) if update => Some(tl!("Update")),
+                        _ => None,
+                    };
+                    if let Some(label) = action
+                        && widgets::button(ui, label, Kind::Primary, 0.0).clicked()
+                    {
+                        self.thumbs_attempted = thumbs.latest.as_ref().map(|r| r.version_label());
+                        self.send(Command::InstallThumbs);
+                    }
+                    ui.add_space(8.0);
+                    let about = "Windows Explorer thumbnails showing inside all Craft files with each Craft app icon";
+                    ui.add(egui::Label::new(RichText::new(about).size(12.0).color(t.muted)).truncate());
+                });
+            });
+        });
+        ui.add_space(8.0);
+    }
+}
+
+fn draw_job_progress(ui: &mut Ui, phase: JobPhase, t: &Tokens) {
+    let (fraction, caption) = match phase {
+        JobPhase::Downloading { done, total } if total > 0 => (
+            Some(done as f32 / total as f32),
+            fmt(tl!("Downloading {done} of {total}"), &[("done", &widgets::human_bytes(done)), ("total", &widgets::human_bytes(total))]),
+        ),
+        JobPhase::Downloading { .. } | JobPhase::Reconnecting { .. } => (None, tl!("Downloading…").to_string()),
+        JobPhase::Verifying => (None, tl!("Verifying…").to_string()),
+        JobPhase::Waiting => (None, tl!("Waiting for other installs…").to_string()),
+        JobPhase::Installing | JobPhase::Removing => (None, tl!("Installing…").to_string()),
+    };
+    widgets::progress(ui, fraction, &caption, t.accent, 200.0);
 }
