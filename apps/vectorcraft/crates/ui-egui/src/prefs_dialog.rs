@@ -280,7 +280,7 @@ pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
 /// The language the draft chooses, so a change shows before OK; `None` while the window is closed.
 pub(crate) fn draft_language(app: &VectorcraftApp) -> Option<crate::i18n::Lang> {
     let code = app.prefs.as_ref()?.draft.get::<String>("interfaceLanguage")?;
-    Some(<crate::i18n::Lang as crate::i18n::LangExt>::interface(&code))
+    Some(crate::i18n::Lang::interface(&code))
 }
 
 /// The draft as JSON, plus `__category`, `__search` and General › Script File Access's rows and error

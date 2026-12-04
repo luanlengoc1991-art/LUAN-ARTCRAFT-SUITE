@@ -1044,7 +1044,7 @@ fn main() -> std::process::ExitCode {
                         if let Some(dir) = file.parent() {
                             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                         }
-                        let options = ControlOptions { port: Some(port), token: None, token_file: Some(file.clone()) };
+                        let options = ControlOptions { port: Some(port), token: None, token_file: Some(file.clone()), ..Default::default() };
                         let token = options.server_token().map_err(|e| e.to_string())?;
                         let (rx, listening) =
                             server::listen(port, token, craft::ui::runtime::windows::WindowHost::of(&starter_ctx)).map_err(|e| e.to_string())?;

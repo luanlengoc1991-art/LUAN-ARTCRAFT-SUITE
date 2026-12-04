@@ -2123,6 +2123,7 @@ const NOT_MESSAGES: &[&str] = &[
     // channel, agent processes): English technical data in its log, like control replies.
     "MCP answered without tools: {line}",
     "a window screenshot answers after a frame: use render_preview here",
+    "this control call answers asynchronously on a later frame",
     "no answer from the MCP server",
     "no free local port between 7979 and 7999",
     "no stdin",

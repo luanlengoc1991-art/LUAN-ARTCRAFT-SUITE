@@ -20,7 +20,10 @@
 use egui::{RichText, Ui};
 
 use crate::VectorcraftApp;
-use crate::widgets::dim_label;
+
+fn dim_label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).color(ui.visuals().weak_text_color()));
+}
 
 pub const ID: &str = "aiCenter";
 
@@ -42,11 +45,11 @@ mod desktop {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::{Duration, Instant};
 
+    use craft::automation::{ControlRequest, Reply};
     use serde_json::{Value, json};
     use vectorcraft_mcp::Backend;
 
     use super::*;
-    use crate::control::{ControlRequest, Outcome};
 
     /// The MCP server's name in the agents' tool names (`mcp__vectorcraft__draw_shape`).
     const SERVER: &str = "vectorcraft";
@@ -967,9 +970,10 @@ mod desktop {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
             let (req, _rx) = ControlRequest::new(method, params);
             match crate::control::handle(self.app, &self.ctx, &req) {
-                Outcome::Done(v) if v["ok"].as_bool() == Some(true) => Ok(v["result"].clone()),
-                Outcome::Done(v) => Err(v["error"].as_str().unwrap_or("error").to_string()),
-                Outcome::Screenshot { .. } => Err("a window screenshot answers after a frame: use render_preview here".into()),
+                Reply::Done(v) if v["ok"].as_bool() == Some(true) => Ok(v["result"].clone()),
+                Reply::Done(v) => Err(v["error"].as_str().unwrap_or("error").to_string()),
+                Reply::Screenshot { .. } => Err("a window screenshot answers after a frame: use render_preview here".into()),
+                _ => Err("this control call answers asynchronously on a later frame".into()),
             }
         }
         fn has_ui(&self) -> bool {
