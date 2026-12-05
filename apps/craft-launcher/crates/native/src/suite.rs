@@ -15,7 +15,7 @@ use std::time::Duration;
 use artcraft_launcher_core::protocol::JobPhase;
 use artcraft_launcher_core::release::{self, Asset, Release};
 use artcraft_launcher_core::suite::{
-    self, MCP_ASSET, MCP_NAME, MCP_SERVER, McpState, SUITE_REPO, SuiteSync, THUMBS_ASSET, THUMBS_NAME, ThumbsState,
+    self, MCP_ASSET, MCP_NAME, MCP_SERVER, McpState, SUITE_REPO, SuiteSync, THUMBS_ASSET, THUMBS_NAME, THUMBS_TAG_PREFIX, ThumbsState,
 };
 use artcraft_launcher_core::version::{self, Version};
 use serde_json::{Value, json};
@@ -101,19 +101,53 @@ fn thumbs_installed_info(dll: &Path) -> (Option<Version>, bool) {
     }
 }
 
-/// ArtCraft Thumbnails' newest release, from github.com's `releases.atom` (zero API quota).
+/// Reads the rolling `artcraft-thumbs` release's `SHA256SUMS.txt` and extracts the newest version
+/// (`artcraft-thumbs-<ver>-windows-x64.dll`) paired with the SHA-256 of `ArtCraft-Thumbs.dll`.
+fn parse_thumbs_rolling_sums(sums: &str) -> Option<(Version, String)> {
+    let entries = release::parse_sha256sums(sums);
+    let sha = entries.iter().find(|(_, n)| n == THUMBS_ASSET).map(|(h, _)| h.clone())?;
+    let ver = entries
+        .iter()
+        .filter_map(|(_, n)| n.strip_prefix("artcraft-thumbs-")?.strip_suffix("-windows-x64.dll").and_then(version::parse))
+        .max_by(version::compare)?;
+    Some((ver, sha))
+}
+
+/// ArtCraft Thumbnails' newest release without using GitHub API quota: checks `releases.atom`
+/// first, then falls back to the fixed rolling `artcraft-thumbs` release's `SHA256SUMS.txt` so it
+/// still works once more than 10 newer app releases push `artcraft-thumbs-v*` out of the Atom feed.
 pub fn latest_thumbs(http: &Http) -> Result<Option<Release>, String> {
     let atom_url = format!("https://github.com/{SUITE_REPO}/releases.atom");
-    let Some(atom) = http.get_text(&atom_url)? else { return Ok(None) };
-    let best = release::tags_from_atom(&atom, SUITE_REPO)
-        .into_iter()
-        .filter_map(|t| suite::thumbs_version_from_tag(&t).map(|v| (v, t)))
-        .max_by(|(a, _), (b, _)| version::compare(a, b));
-    let Some((version, tag)) = best else { return Ok(None) };
-    let base = format!("{}{tag}/", release::download_prefix(SUITE_REPO));
+    let best = http.get_text(&atom_url)?.and_then(|atom| {
+        release::tags_from_atom(&atom, SUITE_REPO)
+            .into_iter()
+            .filter_map(|t| suite::thumbs_version_from_tag(&t).map(|v| (v, t)))
+            .max_by(|(a, _), (b, _)| version::compare(a, b))
+    });
+    if let Some((version, tag)) = best {
+        let base = format!("{}{tag}/", release::download_prefix(SUITE_REPO));
+        let sums_url = format!("{base}SHA256SUMS.txt");
+        if let Some(sums) = http.get_text(&sums_url)?
+            && let Some((sha, _)) = release::parse_sha256sums(&sums).into_iter().find(|(_, n)| n == THUMBS_ASSET)
+        {
+            return Ok(Some(Release {
+                name: format!("{THUMBS_NAME} {version}"),
+                html_url: format!("https://github.com/{SUITE_REPO}/releases/tag/{tag}"),
+                version: Some(version),
+                tag,
+                assets: vec![
+                    Asset { name: THUMBS_ASSET.into(), size: 0, url: format!("{base}{THUMBS_ASSET}"), sha256: Some(sha) },
+                    Asset { name: "SHA256SUMS.txt".into(), size: 0, url: sums_url, sha256: None },
+                ],
+                ..Release::default()
+            }));
+        }
+    }
+    let base = format!("{}artcraft-thumbs/", release::download_prefix(SUITE_REPO));
     let sums_url = format!("{base}SHA256SUMS.txt");
     let Some(sums) = http.get_text(&sums_url)? else { return Ok(None) };
-    let Some((sha, _)) = release::parse_sha256sums(&sums).into_iter().find(|(_, n)| n == THUMBS_ASSET) else { return Ok(None) };
+    let Some((version, sha)) = parse_thumbs_rolling_sums(&sums) else { return Ok(None) };
+    let tag = format!("{THUMBS_TAG_PREFIX}{version}");
     Ok(Some(Release {
         name: format!("{THUMBS_NAME} {version}"),
         html_url: format!("https://github.com/{SUITE_REPO}/releases/tag/{tag}"),
@@ -591,5 +625,14 @@ mod tests {
         assert!(mcp_config(Some("{broken"), exe, &[]).is_err(), "never overwrite an unreadable file");
         assert!(mcp_config(Some("{\n}\n  \"a\": 1\n}"), exe, &[]).is_err(), "nor a damaged one");
         assert!(mcp_config(Some("[]"), exe, &[]).is_err());
+    }
+
+    #[test]
+    fn parses_rolling_thumbs_checksums_when_atom_rolls_past_ten_releases() {
+        let sha = "33bfbb4a4963552feb14ec89422541f9862e965fe552678a2e1bdbe0c1c5d3a8";
+        let sums = format!("{sha}  artcraft-thumbs-0.3.0-windows-x64.dll\n{sha}  ArtCraft-Thumbs.dll\n");
+        let parsed = parse_thumbs_rolling_sums(&sums);
+        assert_eq!(parsed, Some((version::parse("0.3.0").unwrap(), sha.to_string())));
+        assert_eq!(parse_thumbs_rolling_sums("not valid"), None);
     }
 }

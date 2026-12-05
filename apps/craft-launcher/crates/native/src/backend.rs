@@ -180,6 +180,15 @@ impl NativeBackend {
         if let Some(f) = feed {
             self.shared.emit(Event::Notices { announcements: f.announcements, alerts: f.alerts });
         }
+        if let Some(source) = self.source.as_ref() {
+            use artcraft_launcher_core::suite::{MCP_TAG_PREFIX, SUITE_REPO, THUMBS_TAG_PREFIX};
+            if let Some(LatestRelease::Found(r)) = source.cached(SUITE_REPO, MCP_TAG_PREFIX, false) {
+                *self.shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+            }
+            if let Some(LatestRelease::Found(r)) = source.cached(SUITE_REPO, THUMBS_TAG_PREFIX, false) {
+                *self.shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+            }
+        }
     }
 
     fn options(&self) -> BackendOptions {
@@ -301,25 +310,44 @@ impl NativeBackend {
                     });
                 }
             });
-            source.save();
-            // LUAN-ARTCRAFT-SUITE: the apps every computer keeps, and ArtCraft MCP's newest release
-            // (neither uses GitHub API quota). An installed copy is re-registered if a client lost it.
+            // LUAN-ARTCRAFT-SUITE: the apps every computer keeps, plus ArtCraft MCP & Thumbnails.
+            // Reuses the already-coalesced repo release list first (0 extra API calls, sees beyond
+            // GitHub's 10-entry Atom cap), falling back to the quota-free page/rolling routes.
             if mirror.is_none() {
+                use artcraft_launcher_core::suite::{MCP_TAG_PREFIX, SUITE_REPO, THUMBS_TAG_PREFIX};
                 if let Some(list) = crate::suite::fetch_sync(&http, &paths) {
                     shared.emit(Event::SuiteSync(list));
                 }
-                match crate::suite::latest_mcp(&http) {
-                    Ok(found) => *shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner) = found,
-                    Err(e) => log::info!("ArtCraft MCP release: {e}"),
+                let mcp_found = match source.latest(SUITE_REPO, MCP_TAG_PREFIX, false).latest {
+                    LatestRelease::Found(r) => Some(r),
+                    _ => match crate::suite::latest_mcp(&http) {
+                        Ok(found) => found,
+                        Err(e) => {
+                            log::info!("ArtCraft MCP release: {e}");
+                            None
+                        }
+                    },
+                };
+                if mcp_found.is_some() {
+                    *shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner) = mcp_found;
                 }
                 if let Some(exe) = crate::suite::mcp_exe().filter(|e| e.is_file()) {
                     crate::suite::register(&exe);
                 }
                 let latest = shared.mcp_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 shared.emit(Event::Mcp(crate::suite::state(latest)));
-                match crate::suite::latest_thumbs(&http) {
-                    Ok(found) => *shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner) = found,
-                    Err(e) => log::info!("ArtCraft Thumbnails release: {e}"),
+                let thumbs_found = match source.latest(SUITE_REPO, THUMBS_TAG_PREFIX, false).latest {
+                    LatestRelease::Found(r) => Some(r),
+                    _ => match crate::suite::latest_thumbs(&http) {
+                        Ok(found) => found,
+                        Err(e) => {
+                            log::info!("ArtCraft Thumbnails release: {e}");
+                            None
+                        }
+                    },
+                };
+                if thumbs_found.is_some() {
+                    *shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner) = thumbs_found;
                 }
                 let thumbs_latest = shared.thumbs_latest.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let mut thumbs = crate::suite::thumbs_state(thumbs_latest);
@@ -332,6 +360,7 @@ impl NativeBackend {
                 }
                 shared.emit(Event::Thumbs(thumbs));
             }
+            source.save();
             {
                 let answered = shared.answered.lock().unwrap_or_else(PoisonError::into_inner);
                 if SUITE.iter().all(|a| answered.contains(a.id)) {
