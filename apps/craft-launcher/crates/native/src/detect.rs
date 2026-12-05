@@ -189,12 +189,18 @@ pub mod windows {
         pub product_code: String,
         pub version: Option<artcraft_launcher_core::version::Version>,
         pub exe: Option<PathBuf>,
+        /// True when registered under `HKEY_LOCAL_MACHINE` (per-machine / `ALLUSERS=1`).
+        pub per_machine: bool,
     }
 
     /// Every Windows Installer entry for `app`, newest first.
     pub fn msi_installs(app: &CraftApp) -> Vec<MsiInstall> {
         let mut out = Vec::new();
-        for (hive, flags) in [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, 0)] {
+        for (hive, flags, per_machine) in [
+            (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, true),
+            (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, true),
+            (HKEY_CURRENT_USER, 0, false),
+        ] {
             let Ok(root) = RegKey::predef(hive).open_subkey_with_flags(UNINSTALL, KEY_READ | flags) else { continue };
             for code in root.enum_keys().flatten() {
                 let Ok(key) = root.open_subkey_with_flags(&code, KEY_READ | flags) else { continue };
@@ -205,8 +211,8 @@ pub mod windows {
                 }
                 let version = key.get_value::<String, _>("DisplayVersion").ok().and_then(|v| version::parse(&v));
                 let location: String = key.get_value("InstallLocation").unwrap_or_default();
-                let exe = exe_path(app, (!location.is_empty()).then(|| PathBuf::from(location)));
-                out.push(MsiInstall { product_code: code, version, exe });
+                let exe = exe_path(app, (!location.is_empty()).then(|| PathBuf::from(location)), per_machine);
+                out.push(MsiInstall { product_code: code, version, exe, per_machine });
             }
         }
         out.sort_by(|a, b| match (&b.version, &a.version) {
@@ -218,12 +224,65 @@ pub mod windows {
         out
     }
 
-    /// The app's exe: from `App Paths`, the install folder, or Program Files.
-    fn exe_path(app: &CraftApp, location: Option<PathBuf>) -> Option<PathBuf> {
+    /// Whether `app` is currently installed per-machine (`ALLUSERS=1`).
+    ///
+    /// Dual-scope Craft MSIs (`Scope="perUserOrMachine"`) default to per-user in passive mode
+    /// (`UILevel = 3`) and abort with error 1603 when a per-machine copy is already present unless
+    /// `ALLUSERS=1` is passed to `msiexec`.
+    pub fn is_per_machine(app: &CraftApp) -> bool {
+        let installs = msi_installs(app);
+        if let Some(first) = installs.first() {
+            return first.per_machine;
+        }
+        has_registry_install(app, true) && !has_registry_install(app, false)
+    }
+
+    /// Whether the registry records an install of `app` in the machine (`HKLM`) or user (`HKCU`)
+    /// hive, matching the `CRAFT_MACHINE_DIR` / `CRAFT_USER_DIR` checks in the apps' MSI policy.
+    fn has_registry_install(app: &CraftApp, per_machine: bool) -> bool {
+        let scopes = if per_machine {
+            vec![(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY)]
+        } else {
+            vec![(HKEY_CURRENT_USER, 0)]
+        };
+        for (hive, flags) in scopes {
+            for name in app.names() {
+                let subkey = format!(r"Software\{name}");
+                if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(&subkey, KEY_READ | flags) {
+                    for val in ["InstallDir", "InstallFolder"] {
+                        if key.get_value::<String, _>(val).is_ok_and(|s| !s.trim().is_empty()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            for stem in app.stems() {
+                let app_paths = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{stem}.exe");
+                if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(&app_paths, KEY_READ | flags) {
+                    if key.get_value::<String, _>("Path").is_ok_and(|s| !s.trim().is_empty()) {
+                        return true;
+                    }
+                    if key.get_value::<String, _>("").is_ok_and(|p| Path::new(p.trim_matches('"')).is_file()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The app's exe: from `App Paths` (checking the install's own hive first), the install
+    /// folder, or standard per-machine / per-user program folders.
+    fn exe_path(app: &CraftApp, location: Option<PathBuf>, per_machine: bool) -> Option<PathBuf> {
+        let hives = if per_machine {
+            [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, 0)]
+        } else {
+            [(HKEY_CURRENT_USER, 0), (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY)]
+        };
         for stem in app.stems() {
             let app_paths = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{stem}.exe");
-            for flags in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
-                if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(&app_paths, KEY_READ | flags)
+            for (hive, flags) in hives {
+                if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(&app_paths, KEY_READ | flags)
                     && let Ok(path) = key.get_value::<String, _>("")
                 {
                     let p = PathBuf::from(path.trim_matches('"'));
@@ -234,10 +293,20 @@ pub mod windows {
             }
         }
         let mut roots = Vec::new();
+        if !per_machine && let Some(local) = dirs::data_local_dir() {
+            roots.push(local.join("Programs").join("ArtCraft"));
+            roots.push(local.join("Programs"));
+        }
         for var in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(pf) = std::env::var_os(var) {
-                roots.push(PathBuf::from(pf));
+                let pf = PathBuf::from(pf);
+                roots.push(pf.join("ArtCraft"));
+                roots.push(pf);
             }
+        }
+        if per_machine && let Some(local) = dirs::data_local_dir() {
+            roots.push(local.join("Programs").join("ArtCraft"));
+            roots.push(local.join("Programs"));
         }
         exe_candidates(app, location.as_deref(), &roots).into_iter().find(|p| p.exists())
     }

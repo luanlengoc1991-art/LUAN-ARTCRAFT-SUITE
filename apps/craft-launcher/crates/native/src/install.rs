@@ -68,7 +68,7 @@ pub fn install(
         #[cfg(target_os = "macos")]
         PackageKind::Dmg => macos::install_dmg(app, &file, existing, job.paths, &macos::Expect::release(release)).map(|_| None),
         #[cfg(windows)]
-        PackageKind::Msi => windows::run_msi(&file, job.stop, &mut *job.phase).map(|_| None),
+        PackageKind::Msi => windows::run_msi(app, &file, job.stop, &mut *job.phase).map(|_| None),
         #[cfg(target_os = "linux")]
         PackageKind::Deb | PackageKind::Rpm | PackageKind::Flatpak => linux::install_package(kind, &file, job.stop, &mut *job.phase).map(|_| None),
         #[cfg(target_os = "linux")]
@@ -1168,6 +1168,26 @@ mod freebsd {
     }
 }
 
+/// Arguments for `msiexec.exe` when installing or updating an app's MSI in passive mode.
+///
+/// Dual-scope MSIs (`Scope="perUserOrMachine"`) default to per-user in passive mode (`UILevel = 3`)
+/// and fail with error 1603 when an existing copy is installed per-machine unless `ALLUSERS=1` is
+/// passed. Passing `ALLUSERS=1` only when upgrading a per-machine install preserves per-user
+/// (no-UAC) installs for new and per-user copies.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn msi_install_args(msi: &Path, per_machine: bool) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("/i"),
+        msi.as_os_str().to_os_string(),
+        std::ffi::OsString::from("/passive"),
+        std::ffi::OsString::from("/norestart"),
+    ];
+    if per_machine {
+        args.push(std::ffi::OsString::from("ALLUSERS=1"));
+    }
+    args
+}
+
 #[cfg(windows)]
 pub mod windows {
     use artcraft_launcher_core::protocol::CANCELLED;
@@ -1189,13 +1209,15 @@ pub mod windows {
         }
     }
 
-    /// Runs an MSI with a progress window and no restart. Windows asks for permission itself.
-    pub fn run_msi(msi: &Path, stop: &Stop, phase: &mut dyn FnMut(JobPhase)) -> Result<(), String> {
+    /// Runs an MSI with a progress window and no restart. Preserves per-machine scope (`ALLUSERS=1`)
+    /// when updating an existing machine-wide install; Windows asks for permission itself.
+    pub fn run_msi(app: &CraftApp, msi: &Path, stop: &Stop, phase: &mut dyn FnMut(JobPhase)) -> Result<(), String> {
+        let per_machine = crate::detect::windows::is_per_machine(app);
+        let args = msi_install_args(msi, per_machine);
         in_turn(stop, phase, JobPhase::Installing, || {
+            log::info!("{}: running Windows Installer ({} scope)", app.name, if per_machine { "machine, ALLUSERS=1" } else { "user" });
             let status = process::command(msiexec())
-                .arg("/i")
-                .arg(msi)
-                .args(["/passive", "/norestart"])
+                .args(&args)
                 .status()
                 .map_err(|e| format!("couldn't start the Windows Installer ({e})"))?;
             explain(status.code())
@@ -1699,6 +1721,16 @@ mod tests {
         for (appimage, flatpak) in [(true, true), (false, false), (false, true)] {
             assert!(!order_available_kinds(false, appimage, flatpak, true, true).contains(&PackageKind::TarGz));
         }
+    }
+
+    #[test]
+    fn msi_install_args_pass_allusers_only_for_per_machine_installs() {
+        let msi = Path::new(r"C:\Downloads\photocraft-0.23.1-windows-x64.msi");
+        let want_user = ["/i", r"C:\Downloads\photocraft-0.23.1-windows-x64.msi", "/passive", "/norestart"].map(std::ffi::OsString::from);
+        let want_machine =
+            ["/i", r"C:\Downloads\photocraft-0.23.1-windows-x64.msi", "/passive", "/norestart", "ALLUSERS=1"].map(std::ffi::OsString::from);
+        assert_eq!(msi_install_args(msi, false), want_user);
+        assert_eq!(msi_install_args(msi, true), want_machine);
     }
 
     #[cfg(target_os = "macos")]
