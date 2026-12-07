@@ -56,7 +56,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/vectorcraft.git",
         "branch": "main",
-        "importedCommit": "ce619b982dc89f28084f375d902beb2362e9a936",
+        "importedCommit": "4462aaab691c30ac6b196e0f119ba825c4f1c633",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
