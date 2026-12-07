@@ -18,7 +18,12 @@ on:
         required: false
         default: all
       vendor_only:
-        description: 'Only vendor git deps + cargo check + trigger Release for apps already merged on main'
+        description: 'Only vendor git deps + cargo check for apps already merged on main'
+        required: false
+        type: boolean
+        default: false
+      trigger_release:
+        description: 'When vendor_only is true, also dispatch release.yml (leave false if push already triggered Release)'
         required: false
         type: boolean
         default: false
@@ -67,6 +72,7 @@ jobs:
           $manifest = Get-Manifest
           $inputApps = '${{ inputs.apps }}'.Trim()
           $vendorOnly = '${{ inputs.vendor_only }}' -eq 'true'
+          $triggerReleaseOnVendor = '${{ inputs.trigger_release }}' -eq 'true'
 
           if ([string]::IsNullOrWhiteSpace($inputApps) -or $inputApps -eq 'all') {
             # Auto-sync covers all 13 Craft apps; craft-launcher carries unified-repo UI/MCP/Thumbs
@@ -136,7 +142,9 @@ jobs:
                 if (-not (Test-AppCompile $a)) {
                   throw "cargo check failed for $id"
                 }
-                $releaseApps += $id
+                if ($triggerReleaseOnVendor) {
+                  $releaseApps += $id
+                }
               }
               $mergedApps += $id
             }
