@@ -143,6 +143,9 @@ pub struct ExportArgs {
     /// PDF: write CMYK colour
     #[arg(long)]
     pub cmyk: bool,
+    /// PDF: write CMYK colour with the profile of its conversion as the output intent (implies --cmyk)
+    #[arg(long)]
+    pub output_intent: bool,
     /// Android Vector Drawable: what the format can't draw is approximated (bestEffort), left out
     /// (exact) or dropped without notes (ignore)
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
@@ -163,7 +166,13 @@ pub struct ExportArgs {
 impl ExportArgs {
     /// The PDF print options.
     pub fn print(&self) -> PrintSettings {
-        PrintSettings { bleed: self.bleed, crop_marks: self.crop_marks, bleed_marks: self.bleed_marks, cmyk: self.cmyk }
+        PrintSettings {
+            bleed: self.bleed,
+            crop_marks: self.crop_marks,
+            bleed_marks: self.bleed_marks,
+            cmyk: self.cmyk || self.output_intent,
+            output_intent: self.output_intent,
+        }
     }
 }
 
@@ -261,13 +270,18 @@ pub struct CommandsArgs {
 /// roots.
 #[derive(Args)]
 pub struct McpArgs {
-    /// Attach to the app started with `figcraft --control PORT`; a bare port means 127.0.0.1:PORT.
-    /// Refuses the automation roots
+    /// Deprecated, goes in a future release: plain `mcp` finds the open window while the ArtCraft
+    /// Launcher lets agents use FigCraft. Attaches to the app started with `figcraft --control
+    /// PORT`; a bare port means 127.0.0.1:PORT. Refuses the automation roots
     #[arg(long, value_name = "PORT", value_parser = attach, conflicts_with_all = ["automation_read_root", "automation_write_root"])]
     pub attach: Option<String>,
     /// Never use the open app: a session without a window, confined to the automation roots
-    #[arg(long, conflicts_with = "attach")]
+    #[arg(long, conflicts_with_all = ["attach", "when_closed"])]
     pub headless: bool,
+    /// While agents may use FigCraft but it is closed: start it, serve a headless session, or fail
+    /// (default: the app's When FigCraft is closed setting)
+    #[arg(long, value_name = "launch|headless|error", value_parser = when_closed, conflicts_with = "attach")]
+    pub when_closed: Option<figcraft_engine::WhenAppClosed>,
     /// How long the attached app may take over each request, in seconds (1–600; default 60)
     #[arg(long, value_name = "SECONDS", requires = "attach", value_parser = clap::value_parser!(u64).range(1..=600))]
     pub timeout: Option<u64>,
@@ -354,6 +368,12 @@ enum ValueError {
     WholeNumber,
     #[error("expected a port number or host:port")]
     Attach,
+    #[error("expected launch, headless or error")]
+    WhenClosed,
+}
+
+fn when_closed(s: &str) -> Result<figcraft_engine::WhenAppClosed, ValueError> {
+    figcraft_engine::WhenAppClosed::parse(s).ok_or(ValueError::WhenClosed)
 }
 
 fn scale(s: &str) -> Result<f64, ValueError> {
@@ -504,7 +524,7 @@ mod tests {
             "3mm",
             "--crop-marks",
             "--bleed-marks",
-            "--cmyk",
+            "--output-intent",
             "--vd-compat",
             "exact",
         ]) else {
@@ -514,7 +534,7 @@ mod tests {
         assert_eq!((a.scale.scale, a.page.as_deref(), a.node.as_deref()), (2.0, Some("Screens"), Some("Poster")));
         let print = a.print();
         assert!((print.bleed - 3.0 * 72.0 / 25.4).abs() < 1e-9, "{}", print.bleed);
-        assert!(print.crop_marks && print.bleed_marks && print.cmyk);
+        assert!(print.crop_marks && print.bleed_marks && print.cmyk && print.output_intent, "--output-intent implies --cmyk");
         assert_eq!(a.vd_compat, figcraft_doc::VdCompat::Exact);
         // The defaults, and `--out` for `-o`.
         let Command::Export(a) = ok(&["export", "app.figcraft", "--out=exports/"]) else { panic!("export") };

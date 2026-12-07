@@ -734,6 +734,8 @@ pub fn png_insert_chunk(png: Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod abutting_tests;
+#[cfg(test)]
 mod area_moved_tests;
 #[cfg(test)]
 mod backdrop_shadow_tests;
@@ -745,6 +747,8 @@ mod band_tests;
 mod boolean_budget_tests;
 #[cfg(test)]
 mod boolean_cache_tests;
+#[cfg(test)]
+mod boolean_operand_rule_tests;
 #[cfg(test)]
 mod boolean_radius_tests;
 #[cfg(test)]
@@ -765,6 +769,8 @@ mod export_framing_tests;
 mod fig_round_trip_tests;
 #[cfg(test)]
 mod fill_blend_tests;
+#[cfg(test)]
+mod frame_stroke_order_tests;
 #[cfg(test)]
 mod gif_tests;
 #[cfg(test)]

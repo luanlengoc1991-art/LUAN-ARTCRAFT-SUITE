@@ -1,7 +1,7 @@
 use figcraft_doc::geom::CornerStyle;
 
 use super::menu::{blend_menu, context_popup, menu_check, menu_item, menu_popup, preview_blend, row, row_context_menu, row_target};
-use super::stroke::stroke_settings;
+use super::stroke::settings_toggle;
 use super::{
     Align2, BlendMode, CornerRadius, Document, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, ListDrag, MaskType, Node, NodeId, NodeKind, Paint,
     PaintKind, Rect, Sense, StrokeAlign, StyleSlot, Tip, Tokens, Ui, Value, VariableType, common, icons, json, moved_index, pos2, regular,
@@ -370,11 +370,11 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     let (clicked, header) = widgets::section_header_resp(ui, title, &buttons, empty);
     if let Some(i) = clicked {
         if buttons.get(i).is_some_and(|(icon, _)| *icon == Icon::Plus) {
-            // The new paint goes on top; open its picker. A mixed selection has no one index to edit.
-            if app.run(if fills { "fill.add" } else { "stroke.add" }, json!({"ids": ids})).is_some()
-                && let Some(l) = &list
-            {
-                app.open_picker(crate::colorpicker::PickerTarget::Paint { fills, index: l.len(), ids: ids.clone() }, Some(header.rect));
+            // The new paint goes on top and its picker opens; on a mixed selection it replaces every
+            // layer's paints, so the one paint they then share is edited across them all (#2973).
+            if app.run(if fills { "fill.add" } else { "stroke.add" }, json!({"ids": ids, "replace": list.is_none()})).is_some() {
+                let index = list.as_ref().map_or(0, |l| l.len());
+                app.open_picker(crate::colorpicker::PickerTarget::Paint { fills, index, ids: ids.clone() }, Some(header.rect));
             }
         } else {
             style_picker::open(app, ui, &ids, slot);
@@ -456,13 +456,6 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                 field_w,
             );
             app.field_of(&ids, "strokeWeight", e, |n| n.stroke.weight, |v| json!(v.max(0.0)));
-            let adv_id = Id::unique("stroke_adv");
-            let open = ui.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
-            let advanced = |ui: &mut Ui| {
-                if icons::button(ui, Icon::Dots, 24.0, open, tr("Advanced stroke")).clicked() {
-                    ui.data_mut(|d| d.insert_temp(adv_id, !open));
-                }
-            };
             if sided {
                 // The two buttons are one group on the row's right edge: 24 each, 4 between them.
                 widgets::tight_end(ui, |ui| {
@@ -483,15 +476,19 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                             }
                         }
                     });
-                    advanced(ui);
+                    // The advanced stroke settings (style, width profile, join, brush) open in
+                    // their own popover off this button.
+                    settings_toggle(app, ui);
                 });
             } else {
-                advanced(ui);
+                settings_toggle(app, ui);
             }
         });
         // Per-side weights, two to a row (like the corner radii) so a bound variable's name fits:
-        // each side binds to a number variable on its own.
-        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten() {
+        // each side binds to a number variable on its own. Only kinds the canvas draws them on show them.
+        if let Some(sides) = common(doc, sel, |n| n.stroke.sides).flatten()
+            && crate::selection_cache::every(doc, sel, |n| n.kind.has_independent_corners())
+        {
             let col = widgets::col_width(ui.available_width());
             let fields = ["T", "R", "B", "L"].into_iter().zip(figcraft_engine::cmd::props::STROKE_SIDES);
             for first in [0, 2] {
@@ -503,9 +500,6 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
                     }
                 });
             }
-        }
-        if ui.data(|d| d.get_temp::<bool>(Id::unique("stroke_adv"))).unwrap_or(false) {
-            stroke_settings(app, ui, doc, sel);
         }
     }
 }
@@ -557,7 +551,18 @@ fn paint_row(
             match &display.kind {
                 PaintKind::Solid { .. } if bound.is_some() => {
                     let (key, name) = bound.clone().unwrap_or_default();
-                    crate::variable_ui::paint_chip(app, child, &ids, &key, &name, text_r, Id::unique(("bound_paint", fills, i)));
+                    if crate::variable_ui::paint_chip(app, child, &ids, &key, &name, text_r, Id::unique(("bound_paint", fills, i))) {
+                        // The only paint opens the style picker the section's Styles button does (styles
+                        // and colour variables); one of several opens the variable picker for itself.
+                        let only = app.session.doc().ok().is_some_and(|d| {
+                            ids.iter().all(|id| d.node(*id).is_some_and(|n| if fills { n.fills.len() } else { n.strokes.len() } == 1))
+                        });
+                        if only {
+                            style_picker::open(app, child, &ids, if fills { StyleSlot::Fill } else { StyleSlot::Stroke });
+                        } else {
+                            crate::variable_ui::open(child, &ids, &key, VariableType::Color, text_r.left_bottom());
+                        }
+                    }
                 }
                 PaintKind::Solid { color } => {
                     let hex = shown.unwrap_or(*color).to_hex();
