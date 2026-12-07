@@ -107,7 +107,7 @@ impl Session {
         };
         let (u, r) = client.history_len();
         let did = if back { r > redo } else { u > undo };
-        let doc = Arc::new(client.document().clone());
+        let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
         if did {
             live.synced = Some(doc.clone());
         }
@@ -232,7 +232,7 @@ impl Session {
         if changed_main {
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
-            let doc = Arc::new(client.document().clone());
+            let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
             let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
             live.synced = Some(doc.clone());
@@ -270,7 +270,9 @@ impl Session {
             ds.view.zoom = zoom.clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
         }
         ds.revision += 1;
-        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom });
+        // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
+        ds.fit_when_sized = false;
+        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
@@ -349,12 +351,20 @@ impl Session {
     /// Hand your presence in session `id` to the link when it changed.
     fn live_present(&mut self, id: SessionId) {
         let Some(live) = self.live.get(id).filter(|l| l.status == Status::Live) else { return };
-        let moved = live.followed.is_some_and(|f| {
-            self.docs
-                .iter()
-                .find(|d| Some(d.uid) == live.tab)
-                .is_some_and(|ds| ds.page != f.page || !close(ds.view.cx, f.cx) || !close(ds.view.cy, f.cy) || !close(ds.view.zoom, f.zoom))
-        });
+        // Against the view the follow applied, before a resize fits it again: a move made in the
+        // same frame as the resize still stops following.
+        let (moved, resized) = live
+            .followed
+            .and_then(|f| {
+                let ds = self.docs.iter().find(|d| Some(d.uid) == live.tab)?;
+                let moved = ds.page != f.page || !close(ds.view.cx, f.cx) || !close(ds.view.cy, f.cy) || !close(ds.view.zoom, f.zoom);
+                Some((moved, !close(ds.view.vw, f.vw) || !close(ds.view.vh, f.vh)))
+            })
+            .unwrap_or_default();
+        if resized && !moved {
+            self.live_follow_apply(id);
+        }
+        let Some(live) = self.live.get(id) else { return };
         let p = self.presence_in(live);
         let changed = live.sent.as_ref() != Some(&p);
         let Some(live) = self.live.sessions.get_mut(&id) else { return };

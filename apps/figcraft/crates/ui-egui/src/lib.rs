@@ -15,6 +15,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 };
 
 pub mod a11y;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod bidi;
 pub mod canvas;
 pub mod channel;
@@ -38,6 +40,7 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
+pub mod restore;
 pub mod shortcuts;
 pub mod tabs;
 pub mod theme;
@@ -50,6 +53,10 @@ pub mod windows;
 #[cfg(test)]
 mod agent_roots_tests;
 #[cfg(test)]
+mod agents_preferences_tests;
+#[cfg(test)]
+mod align_grid_double_click_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_line_tests;
@@ -61,6 +68,8 @@ mod board_mind_outline_ui_tests;
 mod board_picker_tests;
 #[cfg(test)]
 mod board_ui_tests;
+#[cfg(test)]
+mod bound_paint_chip_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod chat_tests;
 #[cfg(test)]
@@ -74,7 +83,11 @@ mod emoji_font_tests;
 #[cfg(test)]
 mod eraser_bar_tests;
 #[cfg(test)]
+mod image_double_click_tests;
+#[cfg(test)]
 mod ink_bar_pens_tests;
+#[cfg(test)]
+mod publish_withdraw_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
@@ -235,6 +248,8 @@ mod live_join_tests;
 #[cfg(test)]
 mod live_joining_tests;
 #[cfg(test)]
+mod live_layer_link_tests;
+#[cfg(test)]
 mod live_publish_to_tests;
 #[cfg(test)]
 mod live_server_tests;
@@ -261,6 +276,8 @@ mod menu_overflow_tests;
 #[cfg(test)]
 mod menu_scroll_tests;
 #[cfg(test)]
+mod mind_map_handle_ui_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
@@ -283,6 +300,8 @@ mod padding_individual_tests;
 #[cfg(test)]
 mod page_variable_modes_tests;
 #[cfg(test)]
+mod pages_scroll_tests;
+#[cfg(test)]
 mod palette_tests;
 #[cfg(test)]
 mod panel_remove_tests;
@@ -293,6 +312,8 @@ mod panel_width_tests;
 mod panels;
 #[cfg(test)]
 mod paste_image_tests;
+#[cfg(test)]
+mod paste_replace_svg_tests;
 #[cfg(test)]
 mod pen_mode_tests;
 #[cfg(test)]
@@ -343,6 +364,8 @@ mod region_fill_rows_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]
+mod restore_tests;
+#[cfg(test)]
 mod sampled_color_tests;
 #[cfg(test)]
 mod save_as_tests;
@@ -365,9 +388,13 @@ mod shortcuts_tests;
 #[cfg(test)]
 mod stroke_row_tests;
 #[cfg(test)]
+mod stroke_settings_tests;
+#[cfg(test)]
 mod style_folder_rename_tests;
 #[cfg(test)]
 mod style_props_tests;
+#[cfg(test)]
+mod tab_copy_id_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
@@ -387,9 +414,13 @@ mod ui_params_tests;
 #[cfg(test)]
 mod ui_scale_tests;
 #[cfg(test)]
+mod unconnected_library_tests;
+#[cfg(test)]
 mod usage_summary_tests;
 #[cfg(test)]
 mod variable_picker_tests;
+#[cfg(test)]
+mod variables_drag_tests;
 #[cfg(test)]
 mod variables_export_ui_tests;
 #[cfg(test)]
@@ -401,11 +432,15 @@ mod variables_select_tests;
 #[cfg(test)]
 mod variables_window_resize_tests;
 #[cfg(test)]
+mod variant_add_tests;
+#[cfg(test)]
 mod variant_own_value_tests;
 #[cfg(test)]
 mod variants_discovery_tests;
 #[cfg(test)]
 mod vector_align_tests;
+#[cfg(test)]
+mod vector_handle_cursor_tests;
 #[cfg(test)]
 mod vector_keys_tests;
 #[cfg(test)]
@@ -445,9 +480,11 @@ pub use canvas::guides;
 pub use canvas::handles;
 pub use canvas::live_text;
 pub use canvas::measure_overlay;
+pub use canvas::mind_handles;
 pub use canvas::proto_canvas;
 pub use canvas::render_worker;
 use canvas::selection_spacing;
+pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;
 pub use dialogs::credits;
@@ -513,7 +550,7 @@ pub(crate) use clock::repaint_in;
 pub use clock::{AUTO_SAVE_SECS, AUTOSAVE_SECS, FrameClock, ToastClock};
 pub(crate) use open::{drop_overlay, dropped_bytes, is_document, opens};
 pub use services::{
-    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, browser_can_read, browser_stopped,
+    ContentsFuture, Delivery, DialogFuture, MAX_CLIPBOARD_PNG_BYTES, NoServices, ReadFuture, Services, TextFuture, browser_can_read, browser_stopped,
     egui_copy_png, egui_copy_text, save_forgotten_on_open, save_unconfirmed, unreadable,
 };
 use services::{DialogDone, PickFuture, Picked, RepaintWaker};
@@ -561,6 +598,10 @@ pub struct UiState {
     /// The layers the Design panel showed, and the pass it did, while one of its fields had the
     /// keyboard (see `design_selection`).
     pub field_selection: Option<(u64, Vec<figcraft_doc::NodeId>)>,
+    /// A variant just added beside another (the canvas "+" under a selected variant): the Design
+    /// panel's Current variant section edits its first value in a field, and whether that field
+    /// has been given the keyboard yet.
+    pub variant_value_edit: Option<(figcraft_doc::NodeId, bool)>,
     pub right_tab: RightTab,
     /// The tab of the previous frame, to see the right panel change mode.
     pub last_right_tab: RightTab,
@@ -602,6 +643,8 @@ pub struct UiState {
     /// The tab the About window shows.
     pub about_tab: dialogs::AboutTab,
     pub preferences: bool,
+    /// The AI agents window, opened from Preferences (desktop, with the suite's `AI-MCP` flag).
+    pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
@@ -722,6 +765,12 @@ pub struct UiState {
     pub layout_settings: Option<layout_panel::Settings>,
     pub layout_settings_button: Option<egui::Rect>,
     pub layout_settings_anchor: Option<f32>,
+    /// The Stroke section's advanced settings popover (style, width profile, join, brush), the
+    /// stroke row's dots button that toggles it (its rect as drawn this frame) and the top it
+    /// opened at.
+    pub stroke_settings: Option<right::StrokeSettings>,
+    pub stroke_settings_button: Option<egui::Rect>,
+    pub stroke_settings_anchor: Option<f32>,
     /// The style picker shows colour styles as a grid of swatches.
     pub style_grid: bool,
     /// Style folders closed in the style picker.
@@ -823,6 +872,7 @@ impl Default for UiState {
             right_width: PANEL_DEFAULT,
             right_panel_rect: None,
             field_selection: None,
+            variant_value_edit: None,
             right_tab: RightTab::Design,
             last_right_tab: RightTab::Design,
             motion_open: false,
@@ -849,6 +899,7 @@ impl Default for UiState {
             about: false,
             about_tab: dialogs::AboutTab::About,
             preferences: false,
+            agent_settings: false,
             menu_input: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
@@ -916,6 +967,9 @@ impl Default for UiState {
             layout_settings: None,
             layout_settings_button: None,
             layout_settings_anchor: None,
+            stroke_settings: None,
+            stroke_settings_button: None,
+            stroke_settings_anchor: None,
             style_grid: false,
             style_folds: BTreeSet::new(),
             text_preview: None,
@@ -1009,6 +1063,11 @@ pub struct FigApp {
     window_requests: Vec<figcraft_engine::UiRequest>,
     /// Commands waiting for a server ([`FigApp::run_background`]) and what to do with their results.
     waiting: Vec<(String, Done)>,
+    /// The screens there are, `[x, y, width, height]` in screen points (the app says; none known
+    /// in the browser and in tests): restored windows open on them.
+    pub monitors: Vec<[f32; 4]>,
+    /// Keeping and restoring the session.
+    restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.
     pending_dialog: Option<PendingDialog>,
     /// The latest UI context schedules the first poll and wakes the app when a dialog completes.
@@ -1016,6 +1075,10 @@ pub struct FigApp {
     /// The automation roots the app was started with: every frame and control request runs
     /// confined to them ([`windows::guard`]).
     pub automation_roots: Option<Arc<figcraft_engine::file_access::Roots>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch (#2963); `None` in a
+    /// Nightly, which never opens the control channel, and in tests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: Option<agents::Agents>,
     /// The active-document id when synthetic input was queued: a batch is dropped when the file
     /// changed before a UI pass applied it.
     pub(crate) control_input_doc: Option<u64>,

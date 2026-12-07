@@ -466,7 +466,12 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   coordinates on whatever page you look at and nothing is outlined.
 - Colours and names: the host hands out the first free colour of an eight-colour palette and
   "Guest N" to people without a name (Preferences ▸ Your name, `pref.userName`; also in the Share
-  popover and the Join dialog). Changing it while in a session renames you there at once (a
+  popover and the Join dialog; a desktop start arrives named unless you have set one, because it
+  takes the system account's name into that preference). Clearing it goes back to "Guest N" as
+  before, with one exception worth knowing: clearing is not a lasting choice - the next desktop
+  start fills the name from the account again, so it stays cleared only for as long as that run
+  lasts, or until a name of your own is set, which the start-up does not touch. Changing it while
+  in a session renames you there at once (a
   `name` signal, sent again after a reconnect, whose hello has the old name); clearing it keeps
   the session's name until you join again. After a newcomer's `Welcome` the host sends it its own `PeerJoined`, which is how it
   learns its name and colour.
@@ -895,7 +900,10 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   counting); the server keeps the latest in the same `usage.json` entry and answers `assets` with
   them. It sends `reportAssetActions` with its totals of inserted and detached styles and variables,
   counted over the weeks as for components (`asset-actions.json`), and `assetActions` answers with
-  those weeks (`component` is the style's or variable's id). The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
+  those weeks (`component` is the style's or variable's id). A variable mode the file sets on
+  its layers is counted among the variables in both reports, under `mode:` and the first 24 hex
+  digits of the SHA-256 of its collection's id and its own, joined by a newline (the library's
+  snapshot names it); servers keep it as they keep a variable. The variants are appended to the enums, so the older messages keep their bytes; an older server refuses the new
   requests, and the app ignores that.
 
 *Built* (the plugin directory; operating it: [`server.md`](server.md#plugin-directory), publishing and

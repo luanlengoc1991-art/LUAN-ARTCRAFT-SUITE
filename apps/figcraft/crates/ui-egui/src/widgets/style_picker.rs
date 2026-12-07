@@ -167,6 +167,8 @@ pub struct Picker {
     /// The Selection colors row it was opened for: a pick applies to these paints
     /// (`selection.*` commands) instead of `slot` of `ids`.
     colors: Option<Vec<PaintTarget>>,
+    /// Just opened: the next list scrolls the style or variable in use into view.
+    reveal: bool,
 }
 
 /// The source menu's choice: every source, this file's styles, or one enabled library's (by
@@ -203,7 +205,8 @@ pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
     // Opening the style picker closes the colour picker (it would linger beside it).
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None });
+    app.ui.style_picker =
+        Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true });
 }
 
 /// Open the picker for a Selection colors row, level with the pointer: the style or colour
@@ -222,7 +225,7 @@ pub fn open_for_selection(app: &mut FigApp, slot: StyleSlot, style: Option<&str>
     let edit = style.and_then(|s| app.session.doc().ok()?.style(s).map(editing));
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids, y: 140.0, query: String::new(), edit, source: Source::All, colors: None });
+    app.ui.style_picker = Some(Picker { slot, ids, y: 140.0, query: String::new(), edit, source: Source::All, colors: None, reveal: true });
 }
 
 fn editing(s: &Style) -> Editing {
@@ -233,6 +236,23 @@ fn editing(s: &Style) -> Editing {
 /// slot: the row as the selection colors of `ids` list it now (a row that changed links to none).
 fn colors_link(doc: &Document, ids: &[NodeId], targets: &[PaintTarget]) -> Option<Option<String>> {
     Some(selection_colors::collect(doc, ids).into_iter().find(|c| c.targets == targets).and_then(|c| c.style))
+}
+
+/// The colour variable the picker's paints use now (its id in this document): a Selection colors
+/// row's `colors`, else the first paint of `slot` of `ids` when they all use the same one.
+fn bound_variable(doc: &Document, ids: &[NodeId], slot: StyleSlot, colors: Option<&[PaintTarget]>) -> Option<String> {
+    if let Some(targets) = colors {
+        return selection_colors::collect(doc, ids).into_iter().find(|c| c.targets == targets).and_then(|c| c.variable);
+    }
+    if !slot.paints() {
+        return None;
+    }
+    let fills = slot == StyleSlot::Fill;
+    let mut it = ids
+        .iter()
+        .map(|id| doc.node(*id).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, 0).and_then(|k| n.bound.get(k).cloned())));
+    let first = it.next().flatten()?;
+    it.all(|v| v.as_ref() == Some(&first)).then_some(first)
 }
 
 /// The style `slot` of `ids` links to: `Some(Some(id))` one style, `Some(None)` none, None when
@@ -357,6 +377,24 @@ impl Key {
     }
 }
 
+/// The command (and its params) picking a style ([`Act::Apply`]) or colour variable ([`Act::Bind`])
+/// runs on `ids`' `slot`, or on a Selection colors row's paints `colors`; None for other acts.
+fn pick_command(act: &Act, ids: &[NodeId], slot: StyleSlot, colors: Option<&[PaintTarget]>) -> Option<(&'static str, Value)> {
+    Some(match (act, colors) {
+        (Act::Apply(key), Some(targets)) => key.apply_to_colors(targets),
+        (Act::Apply(key), None) => key.apply(ids, slot),
+        (Act::Bind(pick), Some(targets)) => {
+            let mut q = json!({"targets": targets, "variable": pick.id});
+            if let Some(lib) = &pick.library {
+                q["library"] = json!(lib);
+            }
+            ("selection.bindColorVariable", q)
+        }
+        (Act::Bind(pick), None) => crate::variable_ui::bind_command(ids, slot.key(), pick),
+        _ => return None,
+    })
+}
+
 /// What the user asked the picker to do this frame.
 enum Act {
     Apply(Key),
@@ -376,10 +414,11 @@ enum Act {
     ToggleView,
 }
 
-/// What a listing reports besides acts: the style under the pointer, and the preview budget.
+/// What a listing reports besides acts: the style or variable under the pointer (as the pick it
+/// would be), and the preview budget.
 struct Frame {
     act: Option<Act>,
-    hover: Option<Key>,
+    hover: Option<Act>,
     /// Text previews still allowed to render this frame.
     budget: usize,
 }
@@ -489,7 +528,7 @@ fn preview(ui: &Ui, r: Rect, s: &Style, slot: StyleSlot) {
 /// Click, right-click and hover on a listed style become acts.
 fn react(resp: &Response, key: Key, editable: bool, out: &mut Frame) {
     if resp.hovered() {
-        out.hover = Some(key.clone());
+        out.hover = Some(Act::Apply(key.clone()));
     }
     if resp.secondary_clicked() && editable {
         out.act = Some(Act::Edit(key.style));
@@ -540,6 +579,9 @@ fn style_row(ui: &mut Ui, s: &Style, key: Key, slot: StyleSlot, applied: bool, e
     } else if applied {
         icons::paint(ui.painter(), edit_r.shrink(5.0), Icon::Check, t.menu_text);
     }
+    if applied {
+        crate::variable_ui::reveal_if_asked(ui, r);
+    }
     let tip = match (s.description.is_empty(), text_def(s)) {
         (true, None) if !s.bound.is_empty() => Some(format!("{}\n{}", s.name, tr("Uses variables: each layer shows them in its own mode"))),
         (true, None) => None,
@@ -585,6 +627,7 @@ fn style_grid(ui: &mut Ui, list: &[(&Style, Key)], applied: Option<&Key>, editab
                 }
                 if applied == Some(key) {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+                    crate::variable_ui::reveal_if_asked(ui, r);
                 } else if resp.hovered() && !text {
                     ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(4), Stroke::new(1.0, t.menu_text), egui::StrokeKind::Inside);
                 }
@@ -642,6 +685,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
         None => link_of(app, doc, &p.ids, slot),
     };
     let applied = link.clone().flatten().map(|id| Key::of_local(doc, &id));
+    let current = bound_variable(doc, &p.ids, slot, p.colors.as_deref());
     let grid = slot.has_grid() && app.ui.style_grid;
     // The title is the popover's; this row keeps the view toggle, detach and create.
     let (hr, _) = ui.allocate_exact_size(vec2(W, 24.0), Sense::hover());
@@ -678,6 +722,7 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
         source_menu(ui, &libs, &mut p.source);
         ui.add_space(4.0);
     }
+    crate::variable_ui::unconnected_rows(ui, &crate::variable_ui::unconnected_libraries(app, doc), W);
     if let Source::Library(id) = &p.source
         && !libs.iter().any(|l| l.manifest.id == *id)
     {
@@ -708,6 +753,19 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     } else {
         Vec::new()
     };
+    let reveal = p.reveal;
+    // A popup's first pass only measures it: the shown pass asks again.
+    p.reveal = reveal && ui.is_sizing_pass();
+    // The variable in use is revealed over the style in use (its chip opened the picker), so the
+    // request waits for its row, after the styles.
+    let reveal_var =
+        reveal && colors.iter().any(|(lib, _, vars)| vars.iter().any(|v| crate::variable_ui::is_current(doc, current.as_deref(), *lib, v)));
+    if reveal_var {
+        // The measuring pass's request is still pending: the style rows mustn't take it.
+        crate::variable_ui::cancel_reveal(ui.ctx());
+    } else if reveal {
+        crate::variable_ui::ask_reveal(ui.ctx());
+    }
     egui::ScrollArea::vertical().id_salt("style_picker_scroll").max_height(320.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if sources.iter().all(|(_, l)| l.is_empty()) {
@@ -773,16 +831,25 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
             ui.add_space(6.0);
             caption(ui, tr("Color variables"));
         }
+        if reveal_var {
+            crate::variable_ui::ask_reveal(ui.ctx());
+        }
         for (lib, c, vars) in &colors {
             crate::variable_ui::group_caption(ui, *lib, c);
             let all = lib.map_or(&doc.variables, |l| &l.doc.variables);
             for v in vars {
-                if crate::variable_ui::variable_row(ui, all, v, W) {
-                    out.act = Some(Act::Bind(crate::variable_ui::Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() }));
+                let resp = crate::variable_ui::variable_row(ui, all, v, W, crate::variable_ui::is_current(doc, current.as_deref(), *lib, v));
+                let pick = || Act::Bind(crate::variable_ui::Pick { library: lib.map(|l| l.manifest.id.clone()), id: v.id.clone() });
+                if resp.hovered() {
+                    out.hover = Some(pick());
+                }
+                if resp.clicked() {
+                    out.act = Some(pick());
                 }
             }
         }
     });
+    crate::variable_ui::end_reveal(ui);
 }
 
 /// One property row in the editor (a paint, an effect, a grid); paints open the colour picker.
@@ -1298,34 +1365,17 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let ids = p.ids.clone();
     let slot = p.slot;
     let colors = p.colors.clone();
-    // The canvas shows the text style under the pointer on the selected text.
-    if slot == StyleSlot::Text
-        && !close
+    // The canvas shows the style or colour variable under the pointer on what the picker acts on.
+    if !close
         && out.act.is_none()
-        && let Some(key) = &out.hover
+        && let Some((cmd, params)) = out.hover.as_ref().and_then(|h| pick_command(h, &ids, slot, colors.as_deref()))
     {
-        let (cmd, params) = key.apply(&ids, slot);
         app.preview_text(ctx, cmd, params);
     }
     match out.act {
-        Some(Act::Apply(key)) => {
-            let (cmd, params) = match &colors {
-                Some(targets) => key.apply_to_colors(targets),
-                None => key.apply(&ids, slot),
-            };
-            app.run(cmd, params);
-            close = true;
-        }
-        Some(Act::Bind(pick)) => {
-            match &colors {
-                Some(targets) => {
-                    let mut q = json!({"targets": targets, "variable": pick.id});
-                    if let Some(lib) = &pick.library {
-                        q["library"] = json!(lib);
-                    }
-                    app.run("selection.bindColorVariable", q);
-                }
-                None => crate::variable_ui::bind(app, &ids, slot.key(), &pick),
+        Some(pick @ (Act::Apply(_) | Act::Bind(_))) => {
+            if let Some((cmd, params)) = pick_command(&pick, &ids, slot, colors.as_deref()) {
+                app.run(cmd, params);
             }
             close = true;
         }
@@ -1406,7 +1456,8 @@ fn edit_local(app: &mut FigApp, ui: &Ui, slot: StyleSlot, id: &str) {
     let edit = app.session.doc().ok().and_then(|d| d.style(id).map(editing));
     crate::colorpicker::close(app);
     app.ui.style_picker_popover = None;
-    app.ui.style_picker = Some(Picker { slot, ids: app.session.selection(), y, query: String::new(), edit, source: Source::All, colors: None });
+    app.ui.style_picker =
+        Some(Picker { slot, ids: app.session.selection(), y, query: String::new(), edit, source: Source::All, colors: None, reveal: true });
 }
 
 /// `style.move` for the shown style `from` dropped at shown position `to` (`shown` in display

@@ -215,7 +215,10 @@ keep: **File ▸ Publish to server…** with the server's plain address (`wss://
 no `?key=`) puts the open file there, and from any computer or browser that reaches the server,
 **Home ▸ Online** lists it under **Shared by your team on …**; a click opens it, and every edit is
 kept on the server as it is made. In a browser build whose page names the server
-(`<meta name="figcraft-server">`), the Publish dialog already has its address.
+(`<meta name="figcraft-server">`), the Publish dialog already has its address, and with
+`<meta name="figcraft-workspace" content="on">` beside it there is no Publish step at all: the
+page opens on **Home ▸ Online**, and every file made or opened there goes to the server by itself
+(see [packaging/web/README.md](../packaging/web/README.md#live-sessions)).
 
 - **Who may publish.** Reaching the server is all it takes, so turn it on only for a server just
   your team reaches (a private network, an allowlist or a sign-in in front of it). It is refused
@@ -297,12 +300,14 @@ which other files use without anyone copying the library file around.
 - **Usage.** Each time a file's app asks for the library it reports which of its components the
   file uses and how often, and then how many instances of each the file has detached and inserted
   (counted in the file when you detach one, or place, paste or duplicate one), and how many of its
-  layers use each of the library's styles and variables. **Show usage** in the library file
+  layers use each of the library's styles and variables and set each of its variable modes.
+  **Show usage** in the library file
   (`library.usage`) lists the files and the instances and detaches of each component, the
   insertions and detachments of the past 30 days, 90 days or year, and, by its Type choice, the
-  layers and files using each style and variable with their insertions and detachments. Applying
-  a style or variable, or copying or duplicating content that uses it, inserts it, and the Detach
-  button detaches it. Layers inside instances count for their component. Files are
+  layers and files using each style and variable with their insertions and detachments, and
+  those setting each variable mode with its insertions. Applying a style or variable, or setting
+  a mode, or copying or duplicating content that uses it, inserts it, and the Detach button
+  detaches it. Layers inside instances count for their component. Files are
   told apart by their names; a file's report changes only when its usage does. The server counts
   what a file's totals grow past their highest in the week it hears of it, keeps a year of weeks,
   and counts an undo and a redo once. A server from before these counts refuses the reports
@@ -359,6 +364,7 @@ port as everything else; no other service is involved.
 | `figcraft-server check` | Check the settings (after editing the `--config` file) |
 | `figcraft-server healthcheck` | Exit 0 if the server on the `listen` address answers `/healthz`, 1 if not |
 | `figcraft-server files [list] [--sort size\|age\|idle]` | The files: id, name, people in it now, size, created, days unused, expiry, reports, and who published it (`key`, or the address of a file published without it); biggest, oldest or longest unused first |
+| `figcraft-server files add PATH [--name TEXT]` | Publish a `.figcraft` file as the operator (named after the file unless `--name` is given) and print its id with a new edit and view link: no key travels and no app is needed, so a script on the server's machine can put designs into its own server |
 | `figcraft-server files remove FILE` | Remove a file and its links for good (whoever is in it is disconnected) |
 | `figcraft-server links list FILE` | A file's links: id, access, created, label |
 | `figcraft-server links create FILE --access edit\|comment\|view [--label TEXT]` | A new link, printed once |
