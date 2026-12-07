@@ -417,3 +417,19 @@ replace-with = "vg-craft-libs-98583a57b507"
 
 [source."vg-craft-libs-98583a57b507"]
 directory = "vendor/git/craft-libs-98583a57b507"
+
+[source."git+https://github.com/storytold/craft-libs?rev=476e89cae7da3095924a405860d376087ea8b6b2"]
+git = "https://github.com/storytold/craft-libs"
+rev = "476e89cae7da3095924a405860d376087ea8b6b2"
+replace-with = "vg-craft-libs-476e89cae7da"
+
+[source."vg-craft-libs-476e89cae7da"]
+directory = "vendor/git/craft-libs-476e89cae7da"
+
+[source."git+https://github.com/storytold/egui.git?rev=399fc6e0ea65059e37de680f11ebbd177bf7d4ff"]
+git = "https://github.com/storytold/egui.git"
+rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff"
+replace-with = "vg-egui-399fc6e0ea65"
+
+[source."vg-egui-399fc6e0ea65"]
+directory = "vendor/git/egui-399fc6e0ea65"
