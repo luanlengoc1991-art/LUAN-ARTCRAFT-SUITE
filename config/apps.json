@@ -451,7 +451,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/deckcraft.git",
         "branch": "main",
-        "importedCommit": "e7b67fb029abd56fbf4af1d66af8646c84c36318",
+        "importedCommit": "d87969e9a684b614055d478f090955eb4ebe17ef",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
