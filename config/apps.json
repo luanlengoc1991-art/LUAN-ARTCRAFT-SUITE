@@ -227,7 +227,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/effectcraft.git",
         "branch": "main",
-        "importedCommit": "9dcb887121559bee7039f2fb4d050d7e6c103e47",
+        "importedCommit": "8e24f38425976aa8f56c286099bb960da7b1ab7b",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
