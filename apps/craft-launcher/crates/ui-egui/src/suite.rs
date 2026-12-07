@@ -78,12 +78,25 @@ impl LauncherUi {
         }
     }
 
-    /// A job the launcher started by itself ended: tell the user what it did.
+    /// A job the launcher started by itself ended: tell the user what it did (including failures
+    /// while hidden in the tray, other than pauses, cancellations, or an open app waiting quietly).
     pub(crate) fn auto_job_finished(&mut self, app: &str, result: &Result<String, String>) {
         // The launcher's own update is always automatic: its first start says so.
         let auto = self.auto_jobs.remove(app) || app == artcraft_launcher_core::catalog::LAUNCHER_ID;
-        if auto && let Ok(text) = result {
-            self.done_notices.push(text.clone());
+        if !auto {
+            return;
+        }
+        match result {
+            Ok(text) => self.done_notices.push(text.clone()),
+            Err(e)
+                if e != artcraft_launcher_core::protocol::PAUSED
+                    && e != artcraft_launcher_core::protocol::CANCELLED
+                    && e != artcraft_launcher_core::protocol::INSTALL_CANCELLED
+                    && !e.ends_with(" is running. Quit it, then try again.") =>
+            {
+                self.done_notices.push(e.clone());
+            }
+            Err(_) => {}
         }
     }
 

@@ -40,6 +40,27 @@ pub fn is_enabled() -> bool {
     return autostart().is_ok_and(|p| p.exists());
 }
 
+/// Keeps an existing login item pointed at this executable when the user moved or upgraded from
+/// another folder (e.g. standalone `.exe` → MSI install). Does nothing when login start is off or
+/// when running a non-updatable development build (`target/`).
+pub fn refresh_if_enabled(installable: bool) {
+    if !installable || !is_enabled() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let Ok(exe) = program() else { return };
+        let expected = format!("\"{}\" {HIDDEN_FLAG}", exe.display());
+        let current = windows_run().and_then(|k| k.get_value::<String, _>("ArtCraft Launcher").ok());
+        if current.as_deref().is_some_and(|cur| !cur.eq_ignore_ascii_case(&expected)) {
+            match set_enabled(true) {
+                Ok(()) => log::info!("start at login: updated path to {}", exe.display()),
+                Err(e) => log::warn!("start at login: {e}"),
+            }
+        }
+    }
+}
+
 pub fn set_enabled(on: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {

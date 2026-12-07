@@ -84,6 +84,8 @@ fn main() -> ExitCode {
             }
             let _ = std::fs::create_dir_all(&paths.data);
             let _ = std::fs::write(&marker, b"1\n");
+        } else {
+            login::refresh_if_enabled(artcraft_launcher_native::self_update::current().is_some());
         }
     }
     let (tray_loop, woken) = sync_channel(1);

@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use artcraft_launcher_core::feed::{Feed, Notice};
 use artcraft_launcher_core::protocol::JobPhase;
 use artcraft_launcher_core::release::{self, Asset, Release};
 use artcraft_launcher_core::suite::{
@@ -52,6 +53,37 @@ pub fn fetch_sync(http: &Http, paths: &Paths) -> Option<SuiteSync> {
         Err(e) => {
             log::info!("suite list: {e}");
             cached_sync(paths)
+        }
+    }
+}
+
+fn upstream_notices_cache(paths: &Paths) -> PathBuf {
+    paths.cache.join("upstream-status.json")
+}
+
+/// Saved suite-wide notices (e.g. upstream updates waiting for conflict resolution) for first paint.
+pub fn cached_upstream_notices(paths: &Paths) -> Option<(Vec<Notice>, Vec<Notice>)> {
+    let text = std::fs::read_to_string(upstream_notices_cache(paths)).ok()?;
+    let feed = Feed::parse(&text)?;
+    Some((feed.announcements, feed.alerts))
+}
+
+/// Fetches suite-wide upstream sync status notices from GitHub (saved for offline use).
+pub fn fetch_upstream_notices(http: &Http, paths: &Paths) -> Option<(Vec<Notice>, Vec<Notice>)> {
+    match http.get_text(suite::UPSTREAM_STATUS_URL) {
+        Ok(Some(text)) => match Feed::parse(&text) {
+            Some(feed) => {
+                if let Err(e) = write_atomic(&upstream_notices_cache(paths), text.as_bytes()) {
+                    log::warn!("couldn't save upstream status: {e}");
+                }
+                Some((feed.announcements, feed.alerts))
+            }
+            None => cached_upstream_notices(paths),
+        },
+        Ok(None) => None,
+        Err(e) => {
+            log::info!("upstream status: {e}");
+            cached_upstream_notices(paths)
         }
     }
 }

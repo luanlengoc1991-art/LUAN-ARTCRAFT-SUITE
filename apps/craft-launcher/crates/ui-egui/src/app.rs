@@ -266,12 +266,16 @@ impl LauncherUi {
         }
     }
 
-    /// Installed apps with an update waiting (the tray shows the count). Hidden apps are left out,
-    /// so the badge matches the Updates list.
+    /// Installed apps (plus the launcher, MCP and Thumbnails) with an update waiting (the tray
+    /// shows the count). Hidden apps are left out, so the badge matches the Updates list.
     pub fn update_count(&self) -> usize {
+        let launcher = self.launcher_update.is_some();
         let mcp = self.mcp.as_ref().is_some_and(|m| m.update_available());
         let thumbs = self.thumbs.as_ref().is_some_and(|t| t.update_available());
-        self.entries.iter().filter(|e| self.in_filter(e, Filter::Updates)).count() + usize::from(mcp) + usize::from(thumbs)
+        self.entries.iter().filter(|e| self.in_filter(e, Filter::Updates)).count()
+            + usize::from(launcher)
+            + usize::from(mcp)
+            + usize::from(thumbs)
     }
 
     /// Something is downloading or installing, the launcher's own update included: quitting now
@@ -423,9 +427,10 @@ impl LauncherUi {
                 false
             }
             Event::Notices { announcements, alerts } => {
+                let changed = self.announcements != announcements || self.alerts != alerts;
                 self.announcements = announcements;
                 self.alerts = alerts;
-                false
+                changed
             }
             Event::Paused { app, download } => {
                 if let Some(e) = self.entry_mut(&app) {
@@ -504,36 +509,77 @@ impl LauncherUi {
         }
     }
 
-    /// One notification per new version of an installed app.
+    /// One notification per new version of an installed app, the launcher, ArtCraft MCP,
+    /// ArtCraft Thumbnails, or a suite-wide upstream sync notice.
     fn announce_updates(&mut self, host: &mut dyn Host) {
-        let mut fresh = Vec::new();
+        let mut fresh: Vec<(String, String, String)> = Vec::new();
         for e in &self.entries {
             if !self.in_filter(e, Filter::Updates) {
                 continue;
             }
             let Some(v) = e.latest_label() else { continue };
             if self.settings.notified.get(e.app.id) != Some(&v) {
-                fresh.push((e.app.id, e.app.name, v));
+                fresh.push((e.app.id.to_string(), e.app.name.to_string(), v));
             }
         }
-        if fresh.is_empty() {
-            return;
+        if let Some(r) = &self.launcher_update {
+            let v = r.version_label();
+            let id = artcraft_launcher_core::catalog::LAUNCHER_ID;
+            if self.settings.notified.get(id) != Some(&v) {
+                fresh.push((id.to_string(), artcraft_launcher_core::catalog::LAUNCHER.name.to_string(), v));
+            }
         }
-        if self.settings.notify {
-            let (title, body) = match fresh.as_slice() {
-                [(_, name, v)] => {
-                    let body: String = tl!("Open ArtCraft Launcher to update.").to_string();
-                    (crate::i18n::fmt(tl!("{name} {v} is available"), &[("name", name), ("v", v)]), body)
-                }
-                many => {
-                    let body: String = many.iter().map(|(_, n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(", ");
-                    (crate::i18n::fmt(tl!("{count} updates are available"), &[("count", &many.len().to_string())]), body)
-                }
-            };
-            host.notify(&title, &body);
+        if let Some(mcp) = &self.mcp
+            && mcp.update_available()
+            && let Some(r) = &mcp.latest
+        {
+            let v = r.version_label();
+            let id = artcraft_launcher_core::suite::MCP_ID;
+            if self.settings.notified.get(id) != Some(&v) {
+                fresh.push((id.to_string(), artcraft_launcher_core::suite::MCP_NAME.to_string(), v));
+            }
         }
-        for (id, _, version) in fresh {
-            self.settings.notified.insert(id.to_string(), version);
+        if let Some(thumbs) = &self.thumbs
+            && thumbs.update_available()
+            && let Some(r) = &thumbs.latest
+        {
+            let v = r.version_label();
+            let id = artcraft_launcher_core::suite::THUMBS_ID;
+            if self.settings.notified.get(id) != Some(&v) {
+                fresh.push((id.to_string(), artcraft_launcher_core::suite::THUMBS_NAME.to_string(), v));
+            }
+        }
+        if !fresh.is_empty() {
+            if self.settings.notify {
+                let (title, body) = match fresh.as_slice() {
+                    [(_, name, v)] => {
+                        let body: String = tl!("Open ArtCraft Launcher to update.").to_string();
+                        (crate::i18n::fmt(tl!("{name} {v} is available"), &[("name", name.as_str()), ("v", v.as_str())]), body)
+                    }
+                    many => {
+                        let body: String = many.iter().map(|(_, n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(", ");
+                        (crate::i18n::fmt(tl!("{count} updates are available"), &[("count", &many.len().to_string())]), body)
+                    }
+                };
+                host.notify(&title, &body);
+            }
+            for (id, _, version) in fresh {
+                self.settings.notified.insert(id, version);
+            }
+        }
+        for notice in self.announcements.iter().chain(self.alerts.iter()) {
+            if notice.id.is_empty() || self.settings.dismissed_notices.contains(&notice.id) {
+                continue;
+            }
+            let key = format!("notice:{}", notice.id);
+            if self.settings.notified.contains_key(&key) {
+                continue;
+            }
+            if self.settings.notify && (!notice.title.is_empty() || !notice.body.is_empty()) {
+                let title = if notice.title.is_empty() { "ArtCraft Launcher" } else { notice.title.as_str() };
+                host.notify(title, &notice.body);
+            }
+            self.settings.notified.insert(key, "1".to_string());
         }
     }
 

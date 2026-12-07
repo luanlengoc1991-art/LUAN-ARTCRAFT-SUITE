@@ -1497,3 +1497,85 @@ fn with_animations_on_hovering_a_card_animates() {
     let frames = frames_to_hover_the_next_card(&mut h);
     assert!(frames >= 10, "{frames} frames");
 }
+
+#[test]
+fn notifications_cover_launcher_mcp_thumbs_upstream_notices_and_failed_auto_updates() {
+    use artcraft_launcher_core::feed::Notice;
+    use artcraft_launcher_core::suite::{McpState, ThumbsState};
+    use artcraft_launcher_core::version;
+
+    struct RecordHost(Rc<RefCell<Vec<(String, String)>>>);
+    impl Host for RecordHost {
+        fn notify(&mut self, title: &str, body: &str) {
+            self.0.borrow_mut().push((title.to_string(), body.to_string()));
+        }
+    }
+
+    artcraft_launcher_ui_egui::i18n::set_test_lang(artcraft_launcher_ui_egui::i18n::Lang::EN);
+    let evs = vec![
+        Event::LauncherUpdate(release("artcraft-launcher", "0.5.0", NOW)),
+        Event::Mcp(McpState {
+            supported: true,
+            installed: version::parse("0.1.0"),
+            latest: Some(release("artcraft-mcp", "0.2.0", NOW)),
+            ..McpState::default()
+        }),
+        Event::Thumbs(ThumbsState {
+            supported: true,
+            installed: version::parse("0.2.0"),
+            latest: Some(release("artcraft-thumbs", "0.3.0", NOW)),
+            registered: true,
+            ..ThumbsState::default()
+        }),
+        Event::Notices {
+            announcements: vec![Notice {
+                id: "upstream-photocraft-0.24.2".into(),
+                title: "Upstream update needs review".into(),
+                body: "photocraft has merge conflicts on upstream-sync/photocraft".into(),
+                link: Some("https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/issues/1".into()),
+                created_at: Some(NOW),
+            }],
+            alerts: Vec::new(),
+        },
+        Event::JobFinished {
+            app: "artcraft-launcher".into(),
+            result: Err("this copy of ArtCraft Launcher can't update itself; download the new version instead".into()),
+        },
+    ];
+    let backend = Fake {
+        events: evs,
+        sent: Rc::new(RefCell::new(Vec::new())),
+        manage: true,
+        pictures: Rc::default(),
+        asked: Vec::new(),
+        clock: Rc::new(Cell::new(NOW)),
+    };
+    let windowless = egui::Context::default();
+    let mut ui = LauncherUi::new(&windowless, Box::new(backend), Settings { notify: true, auto_update: false, ..Settings::default() });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut host = RecordHost(seen.clone());
+    ui.logic(&windowless, &mut host);
+    assert_eq!(ui.update_count(), 3, "launcher + mcp + thumbs updates counted in tray badge");
+
+    let notices = seen.borrow().clone();
+    assert!(
+        notices.iter().any(|(t, b)| t == "3 updates are available"
+            && b.contains("ArtCraft Launcher 0.5.0")
+            && b.contains("ArtCraft MCP 0.2.0")
+            && b.contains("ArtCraft Thumbnails 0.3.0")),
+        "expected combined update notification: {notices:?}"
+    );
+    assert!(
+        notices.iter().any(|(t, b)| t == "Upstream update needs review" && b.contains("photocraft")),
+        "expected upstream notice notification: {notices:?}"
+    );
+    assert!(
+        notices.iter().any(|(t, _)| t.contains("can't update itself")),
+        "expected failed auto-update reminder notification: {notices:?}"
+    );
+
+    // A second tick with no new versions does not spam duplicate notifications.
+    seen.borrow_mut().clear();
+    ui.logic(&windowless, &mut host);
+    assert!(seen.borrow().is_empty(), "should notify once per version/notice: {:?}", seen.borrow());
+}

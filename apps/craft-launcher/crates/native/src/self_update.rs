@@ -41,6 +41,9 @@ pub enum Install {
     Msi(PathBuf),
     /// The Windows portable zip; the exe (with `portable.txt` beside it).
     Portable(PathBuf),
+    /// A standalone Windows `ArtCraft-Launcher.exe` (no `portable.txt`): replaced in place from
+    /// the portable zip without writing `portable.txt`, keeping user data in `%LOCALAPPDATA%`.
+    Standalone(PathBuf),
     /// The AppImage file.
     AppImage(PathBuf),
     /// A Debian or RPM package; the binary.
@@ -52,7 +55,7 @@ impl Install {
         match self {
             Self::MacApp(_) => PackageKind::Dmg,
             Self::Msi(_) => PackageKind::Msi,
-            Self::Portable(_) => PackageKind::PortableZip,
+            Self::Portable(_) | Self::Standalone(_) => PackageKind::PortableZip,
             Self::AppImage(_) => PackageKind::AppImage,
             Self::Package(kind, _) => *kind,
         }
@@ -123,16 +126,46 @@ fn detect(exe: &Path) -> Option<Install> {
 
 #[cfg(windows)]
 fn detect(exe: &Path) -> Option<Install> {
+    let canonical = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let recorded = msi_install_dir().map(canonical);
+    let default = dirs::data_local_dir().map(|d| canonical(d.join("Programs").join(LAUNCHER.name)));
+    detect_windows(exe, recorded, default)
+}
+
+#[cfg(any(windows, test))]
+fn is_cargo_build_dir(exe: &Path) -> bool {
+    exe.ancestors().skip(1).any(|dir| dir.join("CACHEDIR.TAG").is_file() || dir.join(".cargo-lock").is_file())
+}
+
+#[cfg(any(windows, test))]
+fn is_launcher_exe_name(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("artcraft-launcher.exe"))
+}
+
+#[cfg(any(windows, test))]
+fn detect_windows(exe: &Path, recorded: Option<PathBuf>, default: Option<PathBuf>) -> Option<Install> {
     let dir = exe.parent()?;
     if dir.join("portable.txt").is_file() {
         return Some(Install::Portable(exe.to_path_buf()));
     }
-    // The MSI installs per user, into the folder chosen in its wizard (which it records in the
-    // registry) or by default %LOCALAPPDATA%\Programs\ArtCraft Launcher.
-    let canonical = |p: PathBuf| p.canonicalize().unwrap_or(p);
-    let recorded = msi_install_dir().map(canonical);
-    let default = dirs::data_local_dir().map(|d| canonical(d.join("Programs").join(LAUNCHER.name)));
-    [recorded, default].into_iter().flatten().any(|d| d == dir).then(|| Install::Msi(exe.to_path_buf()))
+    let same_dir = |a: &Path, b: &Path| {
+        a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+    };
+    if [recorded.as_ref(), default.as_ref()].into_iter().flatten().any(|d| same_dir(d, dir)) {
+        return Some(Install::Msi(exe.to_path_buf()));
+    }
+    // A standalone copy (`ArtCraft-Launcher.exe` outside a Cargo `target/` build): migrate to the
+    // installed MSI copy if one is already present on this machine, else self-update in place.
+    if is_launcher_exe_name(exe) && !is_cargo_build_dir(exe) {
+        for msi_dir in [recorded, default].into_iter().flatten() {
+            let msi_exe = msi_dir.join("artcraft-launcher.exe");
+            if msi_exe.is_file() {
+                return Some(Install::Msi(msi_exe));
+            }
+        }
+        return Some(Install::Standalone(exe.to_path_buf()));
+    }
+    None
 }
 
 /// The folder the MSI installed into, as it records it (`packaging/windows/artcraft-launcher.wxs`).
@@ -243,6 +276,23 @@ pub fn update(
                     tmp = ps_quote(&tmp),
                     zip = ps_quote(&file),
                     dir = ps_quote(dir),
+                ),
+                exe,
+            )
+        }
+        #[cfg(windows)]
+        Install::Standalone(exe) => {
+            let tmp = paths.cache.join("launcher-update");
+            windows_helper(
+                pid,
+                &format!(
+                    "$t = {tmp}; Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue; Expand-Archive -LiteralPath {zip} -DestinationPath $t -Force; \
+                     $bin = Get-ChildItem -LiteralPath $t -Recurse -File -Filter 'artcraft-launcher.exe' | Select-Object -First 1; \
+                     if ($bin) {{ Copy-Item -LiteralPath $bin.FullName -Destination {dest} -Force }}; \
+                     Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {zip} -ErrorAction SilentlyContinue",
+                    tmp = ps_quote(&tmp),
+                    zip = ps_quote(&file),
+                    dest = ps_quote(exe),
                 ),
                 exe,
             )
@@ -433,7 +483,35 @@ mod tests {
         assert_eq!(pick(Os::MacOs, Install::MacApp(PathBuf::new()).kind()).as_deref(), Some(names[0]));
         assert_eq!(pick(Os::Windows, Install::Msi(PathBuf::new()).kind()).as_deref(), Some(names[1]));
         assert_eq!(pick(Os::Windows, Install::Portable(PathBuf::new()).kind()).as_deref(), Some(names[2]));
+        assert_eq!(pick(Os::Windows, Install::Standalone(PathBuf::new()).kind()).as_deref(), Some(names[2]));
         assert_eq!(pick(Os::Linux, Install::AppImage(PathBuf::new()).kind()).as_deref(), Some(names[3]));
         assert_eq!(pick(Os::Linux, Install::Package(PackageKind::Deb, PathBuf::new()).kind()).as_deref(), Some(names[4]));
+    }
+
+    #[test]
+    fn windows_detection_handles_standalone_msi_migration_and_cargo_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let standalone_dir = dir.path().join("standalone");
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+        let standalone_exe = standalone_dir.join("ArtCraft-Launcher.exe");
+        std::fs::write(&standalone_exe, b"exe").unwrap();
+        assert_eq!(detect_windows(&standalone_exe, None, None), Some(Install::Standalone(standalone_exe.clone())));
+
+        // When a canonical MSI install also exists on disk, a stray folder copy migrates to it.
+        let msi_dir = dir.path().join("ArtCraft Launcher");
+        std::fs::create_dir_all(&msi_dir).unwrap();
+        let msi_exe = msi_dir.join("artcraft-launcher.exe");
+        std::fs::write(&msi_exe, b"msi").unwrap();
+        assert_eq!(detect_windows(&standalone_exe, Some(msi_dir.clone()), None), Some(Install::Msi(msi_exe.clone())));
+        assert_eq!(detect_windows(&msi_exe, None, Some(msi_dir.clone())), Some(Install::Msi(msi_exe)));
+
+        // A Cargo `target/` build (marked with CACHEDIR.TAG) never updates itself.
+        let target_root = dir.path().join("target");
+        let debug_dir = target_root.join("debug");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        std::fs::write(target_root.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        let dev_exe = debug_dir.join("artcraft-launcher.exe");
+        std::fs::write(&dev_exe, b"dev").unwrap();
+        assert_eq!(detect_windows(&dev_exe, Some(msi_dir), None), None);
     }
 }

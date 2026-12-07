@@ -179,6 +179,8 @@ impl NativeBackend {
         }
         if let Some(f) = feed {
             self.shared.emit(Event::Notices { announcements: f.announcements, alerts: f.alerts });
+        } else if let Some((announcements, alerts)) = crate::suite::cached_upstream_notices(&self.paths) {
+            self.shared.emit(Event::Notices { announcements, alerts });
         }
         if let Some(source) = self.source.as_ref() {
             use artcraft_launcher_core::suite::{MCP_TAG_PREFIX, SUITE_REPO, THUMBS_TAG_PREFIX};
@@ -317,6 +319,11 @@ impl NativeBackend {
                 use artcraft_launcher_core::suite::{MCP_TAG_PREFIX, SUITE_REPO, THUMBS_TAG_PREFIX};
                 if let Some(list) = crate::suite::fetch_sync(&http, &paths) {
                     shared.emit(Event::SuiteSync(list));
+                }
+                if feed.is_none()
+                    && let Some((announcements, alerts)) = crate::suite::fetch_upstream_notices(&http, &paths)
+                {
+                    shared.emit(Event::Notices { announcements, alerts });
                 }
                 let mcp_found = match source.latest(SUITE_REPO, MCP_TAG_PREFIX, false).latest {
                     LatestRelease::Found(r) => Some(r),

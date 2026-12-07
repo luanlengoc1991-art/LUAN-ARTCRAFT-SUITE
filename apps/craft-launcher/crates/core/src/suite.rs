@@ -16,6 +16,8 @@ use crate::version::{self, Version};
 pub const SUITE_REPO: &str = "luanlengoc1991-art/LUAN-ARTCRAFT-SUITE";
 /// The list of apps every computer keeps installed.
 pub const SYNC_URL: &str = "https://raw.githubusercontent.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/main/config/suite-sync.json";
+/// Suite-wide notices (for example, upstream updates awaiting conflict resolution).
+pub const UPSTREAM_STATUS_URL: &str = "https://raw.githubusercontent.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/main/config/upstream-status.json";
 /// Job id of ArtCraft MCP's install (in `Event::Progress` / `Event::JobFinished`).
 pub const MCP_ID: &str = "artcraft-mcp";
 pub const MCP_NAME: &str = "ArtCraft MCP";
