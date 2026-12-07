@@ -174,6 +174,9 @@ fn shaping_key(p: &CharProps) -> CharProps {
 #[derive(Clone, Debug, Default)]
 pub struct SubstCtx {
     pub page_name: Option<String>,
+    /// The page names that replace `page_name` from a story byte on, in byte order: the lines of
+    /// a paragraph that runs on into a frame on another page show that page's number.
+    pub page_names_from: Vec<(usize, Option<String>)>,
     /// The section marker text of the page being composed (`None` on parent pages: "Section").
     pub section_marker: Option<String>,
     /// Text variable values by index (on the page being composed).
@@ -203,6 +206,14 @@ pub struct SubstCtx {
 impl SubstCtx {
     fn upright(&self) -> Upright {
         Upright { vertical: self.vertical, rotate_roman: self.rotate_roman }
+    }
+
+    /// The page name a page number marker at story byte `byte` shows.
+    pub fn page_name_at(&self, byte: usize) -> Option<&str> {
+        match self.page_names_from.iter().rev().find(|(from, _)| *from <= byte) {
+            Some((_, name)) => name.as_deref(),
+            None => self.page_name.as_deref(),
+        }
     }
 }
 
@@ -403,7 +414,7 @@ fn resolve_pieces(input: &ShapeInput<'_, '_>, table: &mut StyleTable<'_>) -> (Ve
     }
     // Each run, cut where nested / GREP styles start and end.
     let bands = overlay_bands(&overlays);
-    let mut segments: Vec<(usize, usize, Option<&str>, &designcraft_doc::CharFormat)> = Vec::new();
+    let mut segments: Vec<(usize, usize, &[usize], &designcraft_doc::CharFormat)> = Vec::new();
     for (rr, fmt) in story.runs() {
         let a = rr.start.max(range.start);
         let b = rr.end.min(range.end);
@@ -411,7 +422,7 @@ fn resolve_pieces(input: &ShapeInput<'_, '_>, table: &mut StyleTable<'_>) -> (Ve
             continue;
         }
         if overlays.is_empty() {
-            segments.push((a, b, None, fmt));
+            segments.push((a, b, &[], fmt));
             continue;
         }
         // The band holding `a`, then each following band up to `b`. Bands start at 0, so one
@@ -420,8 +431,8 @@ fn resolve_pieces(input: &ShapeInput<'_, '_>, table: &mut StyleTable<'_>) -> (Ve
         let mut at = a;
         while at < b {
             let to = bands.get(k + 1).map_or(b, |(next, _)| (*next).min(b));
-            let top = bands.get(k).and_then(|(_, top)| *top).map(|i| overlays[i].1.as_str());
-            segments.push((at, to, top, fmt));
+            let covering = bands.get(k).map_or(&[][..], |(_, c)| &c[..]);
+            segments.push((at, to, covering, fmt));
             at = to;
             k += 1;
         }
@@ -429,15 +440,17 @@ fn resolve_pieces(input: &ShapeInput<'_, '_>, table: &mut StyleTable<'_>) -> (Ve
     // Resolve every segment, then shape runs of segments that differ only in how they are
     // painted as one piece, so kerning, ligatures and joining work across a colour change.
     let mut resolved = Vec::new();
-    for (a, b, overlay, fmt) in segments {
-        // A nested / GREP character style sits under the run's own style and overrides.
+    for (a, b, covering, fmt) in segments {
+        // Nested / GREP character styles sit under the run's own style and overrides, each on
+        // top of the ones before it: where two set the same attribute, the later one wins.
         let base;
-        let para_chars = match overlay {
-            Some(st) => {
-                base = styles.resolve_char(para_chars, &designcraft_doc::CharFormat { style: st.to_string(), over: Default::default() });
-                &base
-            }
-            None => para_chars,
+        let para_chars = if covering.is_empty() {
+            para_chars
+        } else {
+            base = covering.iter().filter_map(|&i| overlays.get(i)).fold(para_chars.clone(), |cp, (_, st)| {
+                styles.resolve_char(&cp, &designcraft_doc::CharFormat { style: st.clone(), over: Default::default() })
+            });
+            &base
         };
         let props = styles.resolve_char(para_chars, fmt);
         if let Some(font) = styles.composite_font(&props.font_family) {
@@ -545,7 +558,16 @@ fn shape_pieces(input: &ShapeInput<'_, '_>, table: &mut StyleTable<'_>, pieces: 
         if first.composite_note {
             if let Some(composite) = styles.composite_font(&first.props.font_family) {
                 let at = first.range.start;
-                let label = sub.notes.get(&at).map_or("#", String::as_str);
+                let strong = |c| match unicode_bidi::bidi_class(c) {
+                    unicode_bidi::BidiClass::AL => Some(true),
+                    unicode_bidi::BidiClass::L | unicode_bidi::BidiClass::R => Some(false),
+                    _ => None,
+                };
+                // The reference's Digits apply as in shape_run_raw (#1510), from the last strong character up to and including the reference.
+                let context =
+                    story.text.get(..first.range.end).unwrap_or("").chars().rev().take_while(|c| !matches!(c, '\n' | '\r')).find_map(strong);
+                let mode = digit_mode(&first.props, context);
+                let label: String = sub.notes.get(&at).map_or("#", String::as_str).chars().map(|ch| mode.map(ch, &first.props.language)).collect();
                 let begin = glyphs.len();
                 let mut segments: Vec<(usize, usize, Option<&designcraft_doc::cjk::CompositeFontEntry>)> = Vec::new();
                 for (at, c) in label.char_indices() {
@@ -916,7 +938,7 @@ fn shape_run_raw(
                     let s = if c == story::SECTION_MARKER {
                         sub.section_marker.clone().unwrap_or_else(|| "Section".into())
                     } else {
-                        sub.page_name.clone().unwrap_or_else(|| "#".into())
+                        sub.page_name_at(i).unwrap_or("#").to_owned()
                     };
                     // Page numbers follow the text's Digits setting like typed figures do.
                     let mode = digit_mode(p, arabic_context);
@@ -971,8 +993,11 @@ fn shape_run_raw(
                     }
                 },
                 designcraft_doc::FOOTNOTE_REF | designcraft_doc::ENDNOTE_REF => {
-                    let s = sub.notes.get(&i).map_or("#", String::as_str);
-                    shape_segment(db, text, i..i + c.len_utf8(), Some(s), p, &primary, auto_leading, styles, out, sub.upright());
+                    // Like page numbers, a note's number follows the Digits of its reference's
+                    // character style; it was always drawn in Western digits (#1510).
+                    let mode = digit_mode(p, arabic_context);
+                    let s: String = sub.notes.get(&i).map_or("#", String::as_str).chars().map(|ch| mode.map(ch, &p.language)).collect();
+                    shape_segment(db, text, i..i + c.len_utf8(), Some(&s), p, &primary, auto_leading, styles, out, sub.upright());
                 }
                 _ => {
                     // Zero-width control glyph carrying metrics (tabs get their width at line layout).
@@ -1287,6 +1312,13 @@ fn shape_segment(
     let k_v = k * p.v_scale;
     let n = shaped.len();
     let fref = FaceRef::of(face);
+    // Cluster starts (story bytes) in logical order: a cluster ends where the next one starts.
+    let mut starts: Vec<usize> = shaped.iter().map(|g| range.start + g.cluster).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let joined_on = replacement.is_none() && p.positional_form != "Isolated";
+    // No tracking between two Arabic letters that join: InDesign keeps a joined word together.
+    let tracked_at = |sg: &ShapedGlyph| !(joined_on && joins_after_cluster(text, &starts, range.start + sg.cluster, range.end));
     for (gi, sg) in shaped.iter().enumerate() {
         let up = upright.get(gi).copied().unwrap_or(false);
         let (byte, len, ch) = if replacement.is_some() {
@@ -1321,10 +1353,11 @@ fn shape_segment(
         };
         let (ascent, descent) = if up { (em_top * k_v, -em_bottom * k_v) } else { (ascent, descent) };
         let body = adv;
+        let tracked = last_in_cluster && ch != SOFT_HYPHEN && tracked_at(sg);
         let mut track = 0.0;
         if ch == SOFT_HYPHEN {
             adv = 0.0;
-        } else if last_in_cluster {
+        } else if tracked {
             track = tracking + manual;
             adv += track;
         }
@@ -1386,6 +1419,15 @@ fn shape_segment(
             list_label: false,
         });
     }
+}
+
+/// Whether the cluster starting at byte `cl` of `text` (ending at the next of `starts`, or at
+/// `end`) ends in an Arabic letter that joins the letter after it (marks skipped).
+fn joins_after_cluster(text: &str, starts: &[usize], cl: usize, end: usize) -> bool {
+    let to = starts.iter().copied().find(|&s| s > cl).unwrap_or(end);
+    let Some(last) = text.get(..to).and_then(|t| t.chars().rev().find(|c| !is_mark(*c))) else { return false };
+    let next = text.get(to..).and_then(|t| t.chars().find(|c| !is_mark(*c)));
+    (last == '\u{0640}' || crate::joins_next(last)) && next.is_some_and(|c| c == '\u{0640}' || crate::joins_prev(c))
 }
 
 /// `src` cut into runs set upright in vertical text (CJK, and with `rotate_roman` half-width
@@ -1529,11 +1571,11 @@ fn digit_mode(p: &designcraft_doc::CharProps, arabic_context: Option<bool>) -> d
     }
 }
 
-/// The stretches between `overlays`' boundaries, as `(start, overlay on top)` sorted by start:
-/// a stretch runs to the next one's start, and the one on top is the last overlay covering it
-/// (later ones win). One sweep over the boundaries; picking the top overlay by scanning them all
-/// for each stretch was quadratic when a GREP style matched every character.
-fn overlay_bands(overlays: &[(std::ops::Range<usize>, String)]) -> Vec<(usize, Option<usize>)> {
+/// The stretches between `overlays`' boundaries, as `(start, overlays covering it)` sorted by
+/// start: a stretch runs to the next one's start, and its overlays are in application order
+/// (each applies on top of the ones before, #3761). One sweep over the boundaries; scanning every
+/// overlay for each stretch was quadratic when a GREP style matched every character.
+fn overlay_bands(overlays: &[(std::ops::Range<usize>, String)]) -> Vec<(usize, Vec<usize>)> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut ends: Vec<(usize, usize)> = Vec::new();
     for (i, (r, _)) in overlays.iter().enumerate().filter(|(_, (r, _))| r.start < r.end) {
@@ -1558,7 +1600,7 @@ fn overlay_bands(overlays: &[(std::ops::Range<usize>, String)]) -> Vec<(usize, O
             active.insert(starts[s].1);
             s += 1;
         }
-        out.push((at, active.last().copied()));
+        out.push((at, active.iter().copied().collect()));
     }
     out
 }
@@ -1567,9 +1609,10 @@ fn overlay_bands(overlays: &[(std::ops::Range<usize>, String)]) -> Vec<(usize, O
 mod tests {
     use super::overlay_bands;
 
-    /// The band sweep picks the same top overlay as checking every overlay at each boundary.
+    /// The band sweep finds the same overlays, in the same order, as checking every overlay at
+    /// each boundary.
     #[test]
-    fn overlay_bands_match_the_last_covering_overlay() {
+    fn overlay_bands_match_every_covering_overlay() {
         let overlays: Vec<(std::ops::Range<usize>, String)> = [(2..9, "a"), (0..4, "b"), (4..4, "empty"), (3..6, "c"), (8..12, "d"), (5..7, "e")]
             .into_iter()
             .map(|(r, s)| (r, s.to_string()))
@@ -1577,7 +1620,7 @@ mod tests {
         let bands = overlay_bands(&overlays);
         for at in 0..14 {
             let k = bands.partition_point(|(start, _)| *start <= at) - 1;
-            let want = overlays.iter().rposition(|(r, _)| r.start <= at && at < r.end);
+            let want: Vec<usize> = (0..overlays.len()).filter(|&i| overlays[i].0.contains(&at)).collect();
             assert_eq!(bands[k].1, want, "at {at}");
         }
     }
@@ -1590,7 +1633,7 @@ mod tests {
         let t = std::time::Instant::now();
         let bands = overlay_bands(&overlays);
         assert_eq!(bands.len(), n + 1);
-        assert_eq!(bands[n / 2], (n / 2, Some(n / 2)));
+        assert_eq!(bands[n / 2], (n / 2, vec![n / 2]));
         assert!(t.elapsed().as_secs() < 5);
     }
 }
