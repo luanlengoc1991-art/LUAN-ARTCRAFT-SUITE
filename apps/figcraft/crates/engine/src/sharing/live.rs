@@ -77,13 +77,16 @@ pub use types::{
     SharedLink, Status, TOO_LARGE_TO_JOIN, Upload, Via, WayIn, WebPage, join_target, parse_color,
 };
 
-/// The view a follow last applied: any other view means the user moved.
+/// The view a follow last applied, and the canvas size it was fitted to: any other view means the
+/// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
     page: NodeId,
     cx: f64,
     cy: f64,
     zoom: f64,
+    vw: f64,
+    vh: f64,
 }
 
 /// One live session (see the module docs): a document's, or a join on its way to its own tab.
@@ -160,6 +163,8 @@ pub struct Live {
     unconfirmed_since: Option<web_time::Instant>,
     /// A publish stopped before the server had the file: its failure is the upload's.
     publish_failed: bool,
+    /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
+    open_on: Option<NodeId>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -413,10 +418,21 @@ impl Lives {
     /// the invite link of a join, the server address a file is published to; while automation
     /// roots confine the work, only one on a server they allow may be reached.
     fn start<T>(&mut self, cmd: &str, target: Option<&str>, start: impl FnOnce(&mut dyn LiveLink, SessionId) -> Result<T>) -> Result<(SessionId, T)> {
+        let id = self.last.saturating_add(1);
+        let link = self.reach(cmd, target)?;
+        let out = start(link, id)?;
+        self.last = id;
+        Ok((id, out))
+    }
+
+    /// The link, for command `cmd` to reach `target` (the invite link of a join or of a session
+    /// joined again, the server address a file is published to). While automation roots confine
+    /// the work, only one on a server they allow may be reached.
+    fn reach(&mut self, cmd: &str, target: Option<&str>) -> Result<&mut dyn LiveLink> {
         let link = self.link.as_deref_mut().ok_or_else(|| unavailable(cmd))?;
         if let Some(roots) = crate::file_access::current() {
             let allowed = target.is_some_and(|t| match cmd {
-                "collab.join" => link.automation_join_allowed(t, roots.allowed_servers()),
+                "collab.join" | "collab.reconnect" => link.automation_join_allowed(t, roots.allowed_servers()),
                 "collab.publish" | "collab.share" => link.automation_server_allowed(t, roots.allowed_servers()),
                 _ => false,
             });
@@ -424,10 +440,7 @@ impl Lives {
                 return Err(EngineError::Disabled(cmd.to_string(), crate::file_access::NETWORK_REFUSED.into()));
             }
         }
-        let id = self.last.saturating_add(1);
-        let out = start(link, id)?;
-        self.last = id;
-        Ok((id, out))
+        Ok(link)
     }
 
     /// Session `live` started on the link: it takes its tab over from what was there (a session

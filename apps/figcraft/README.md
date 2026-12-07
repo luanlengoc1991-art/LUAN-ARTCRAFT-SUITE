@@ -283,6 +283,8 @@ Linux, and tarball), FreeBSD (x86_64 and ARM64), and web builds. For 32-bit Wind
 with both an x86 MSI and portable ZIP. Maintainers can find build, signing, and publication instructions
 in [`docs/releasing.md`](docs/releasing.md).
 
+Current prebuilt FreeBSD downloads require FreeBSD 15.1 or later; they are not compatible with FreeBSD 14.x.
+
 On macOS (11 Big Sur or later) and Linux, [Homebrew](https://brew.sh) installs the app, and `brew upgrade` keeps it current:
 
 ```sh
@@ -302,7 +304,7 @@ know what sharing does:
   `collab.craftapps.dev`; you can set another one, or your own, in Preferences (and a build can
   ship without it: [`docs/releasing.md`](docs/releasing.md#the-default-server)). The file stays on
   the server after you stop sharing, until you remove it (Share ▸ Advanced ▸ Remove from server…)
-  or nobody has opened it for 30 days, when a public server deletes it.
+  or nobody has opened it for a while (14 days on the default server), when the server deletes it.
 - **It is not end-to-end encrypted.** The connection to the server is encrypted (TLS), but the
   server stores the file unencrypted and whoever runs the server can read it. Don't share
   confidential work through a server you don't trust; run your own

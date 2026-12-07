@@ -17,6 +17,7 @@ pub mod colors;
 pub mod comments;
 pub mod design_review;
 pub mod facilitation;
+pub mod font_record;
 pub mod geometry;
 pub mod handoff;
 pub mod ids;
@@ -45,6 +46,7 @@ pub use design_review::{DesignPreset, DesignReview, GRID_MAX, GRID_MIN, MAX_BRAN
 pub use facilitation::*;
 pub use figcraft_color as color;
 pub use figcraft_geom as geom;
+pub use font_record::FontRecord;
 pub use handoff::*;
 pub use image_data::{ImageData, ImageLoader};
 pub use library::*;
@@ -300,6 +302,10 @@ pub struct Document {
     /// exported, and pages at their defaults are left out of the file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub timelines: BTreeMap<NodeId, crate::anim::motion::TimelineSettings>,
+    /// The fonts the text is set in, as they were when the file was last saved (see
+    /// [`font_record`]); written when the file is saved, by family and style.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fonts: Vec<FontRecord>,
 }
 
 impl Default for Document {
@@ -345,6 +351,7 @@ impl Document {
             votes: BTreeMap::new(),
             vote_history: Vec::new(),
             timelines: BTreeMap::new(),
+            fonts: Vec::new(),
         }
     }
 
@@ -392,6 +399,23 @@ impl Document {
     /// The id [`alloc_id`](Self::alloc_id) returns next.
     pub fn next_id(&self) -> NodeId {
         NodeId(self.next_id.next)
+    }
+
+    /// Replace the document's raw node map and `next_id` counter (used by compact format loaders
+    /// before [`Self::validate`] / [`Self::repair`]).
+    ///
+    /// On a fresh single-user document (`client_id() == 0`) the saved `next_id` is preserved; on a
+    /// document bound to a collaboration client the counter is normalized into that client's ID
+    /// space so [`Self::alloc_id`] never emits cross-client IDs.
+    pub fn set_raw_nodes(&mut self, nodes: impl IntoIterator<Item = (NodeId, Arc<Node>)>, next_id: NodeId) {
+        self.nodes = nodes.into_iter().map(|(id, node)| (id, NodeArc(node))).collect();
+        let client = self.next_id.client;
+        if client == 0 {
+            self.next_id.next = next_id.0;
+        } else {
+            self.set_client_id(client);
+        }
+        self.dirty = Dirty::default();
     }
 
     /// The collaboration client ids are allocated for (0: none, a single-user document).
