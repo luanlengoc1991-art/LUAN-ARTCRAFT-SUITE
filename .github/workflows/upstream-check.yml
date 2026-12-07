@@ -230,43 +230,45 @@ jobs:
             }
           }
 
-          # Recompute full upstream status across all apps for Issue #1 and Launcher reminder JSON
-          $ErrorActionPreference = 'Continue'
-          $rowsRaw = ./scripts/upstream-status.ps1 -Json
-          $ErrorActionPreference = 'Stop'
-          $rows = @($rowsRaw | ConvertFrom-Json)
-          $pendingCraft = @($rows | Where-Object { $_.app -ne 'craft-launcher' -and $_.state -ne 'up-to-date' })
+          if (-not $vendorOnly) {
+            # Recompute full upstream status across all apps for Issue #1 and Launcher reminder JSON
+            $ErrorActionPreference = 'Continue'
+            $rowsRaw = ./scripts/upstream-status.ps1 -Json
+            $ErrorActionPreference = 'Stop'
+            $rows = @($rowsRaw | ConvertFrom-Json)
+            $pendingCraft = @($rows | Where-Object { $_.app -ne 'craft-launcher' -and $_.state -ne 'up-to-date' })
 
-          $announcements = @()
-          if ($pendingCraft.Count -gt 0) {
-            $sigSource = ($pendingCraft | Sort-Object app | ForEach-Object { "$($_.app):$($_.upstream)" }) -join '|'
-            $shaBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sigSource))
-            $sig = ([BitConverter]::ToString($shaBytes) -replace '-', '').Substring(0, 12).ToLower()
-            $details = @($pendingCraft | ForEach-Object {
-              $why = if ($blockedReasons.ContainsKey($_.app)) { " ($($blockedReasons[$_.app]))" } else { '' }
-              "$($_.app)@$($_.upstream)$why"
-            })
-            $announcements += [ordered]@{
-              id = "upstream-pending-$sig"
-              title = "Upstream update needs review ($($pendingCraft.Count) app)"
-              body = "Auto-synced clean apps. Needs conflict/build review: $($details -join ', ')."
-              link = "https://github.com/$env:GITHUB_REPOSITORY/issues"
+            $announcements = @()
+            if ($pendingCraft.Count -gt 0) {
+              $sigSource = ($pendingCraft | Sort-Object app | ForEach-Object { "$($_.app):$($_.upstream)" }) -join '|'
+              $shaBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sigSource))
+              $sig = ([BitConverter]::ToString($shaBytes) -replace '-', '').Substring(0, 12).ToLower()
+              $details = @($pendingCraft | ForEach-Object {
+                $why = if ($blockedReasons.ContainsKey($_.app)) { " ($($blockedReasons[$_.app]))" } else { '' }
+                "$($_.app)@$($_.upstream)$why"
+              })
+              $announcements += [ordered]@{
+                id = "upstream-pending-$sig"
+                title = "Upstream update needs review ($($pendingCraft.Count) app)"
+                body = "Auto-synced clean apps. Needs conflict/build review: $($details -join ', ')."
+                link = "https://github.com/$env:GITHUB_REPOSITORY/issues"
+              }
             }
-          }
 
-          $statusObj = [ordered]@{
-            important_notices = [ordered]@{
-              announcements = [object[]]$announcements
-              alerts = [object[]]@()
+            $statusObj = [ordered]@{
+              important_notices = [ordered]@{
+                announcements = [object[]]$announcements
+                alerts = [object[]]@()
+              }
             }
-          }
-          $statusJson = ($statusObj | ConvertTo-Json -Depth 6) + "`n"
-          $statusPath = Join-Path (Get-Location) 'config\upstream-status.json'
-          $oldJson = if (Test-Path $statusPath) { [System.IO.File]::ReadAllText($statusPath) } else { '' }
-          if (($oldJson -replace "`r`n", "`n") -ne ($statusJson -replace "`r`n", "`n")) {
-            [System.IO.File]::WriteAllText($statusPath, ($statusJson -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
-            git add config/upstream-status.json
-            git commit -m "chore(upstream): update launcher upstream status notices"
+            $statusJson = ($statusObj | ConvertTo-Json -Depth 6) + "`n"
+            $statusPath = Join-Path (Get-Location) 'config\upstream-status.json'
+            $oldJson = if (Test-Path $statusPath) { [System.IO.File]::ReadAllText($statusPath) } else { '' }
+            if (($oldJson -replace "`r`n", "`n") -ne ($statusJson -replace "`r`n", "`n")) {
+              [System.IO.File]::WriteAllText($statusPath, ($statusJson -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
+              git add config/upstream-status.json
+              git commit -m "chore(upstream): update launcher upstream status notices"
+            }
           }
 
           $ahead = (git rev-list --count origin/main..HEAD).Trim()
@@ -283,46 +285,48 @@ jobs:
             gh workflow run ci.yml -f apps="$csv"
           }
 
-          # Update GitHub Issue #1 (and post a notification comment when blocked apps remain)
-          $lines = @('| App | State | Imported | Upstream | Local commits | Note |', '|---|---|---|---|---|---|')
-          foreach ($r in $rows) {
-            $note = if ($mergedApps -contains $r.app) { 'auto-synced this run' }
-                    elseif ($blockedReasons.ContainsKey($r.app)) { $blockedReasons[$r.app] }
-                    elseif ($r.app -eq 'craft-launcher' -and $r.state -ne 'up-to-date') { 'customized unified-repo launcher' }
-                    else { '' }
-            $lines += "| $($r.app) | $($r.state) | ``$($r.imported)`` | ``$($r.upstream)`` | $($r.localCommits) | $note |"
-          }
-          $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
-          $summaryLine = if ($mergedApps.Count -gt 0) { "Auto-synced & queued release for: **$($mergedApps -join ', ')**." } else { "No new clean merges this run." }
-          $body = @"
-          Automatic Upstream Sync ($stamp UTC).
-          $summaryLine
-
-          $($lines -join "`n")
-
-          To resolve a conflicted app locally:
-          ``````powershell
-          scripts\upstream-update.ps1 -App <id>
-          ``````
-          See docs/UPSTREAM-SYNC.md and docs/CONFLICTS.md.
-          "@
-          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'upstream-report.md') -Value $body -Encoding UTF8
-
-          $title = 'Upstream updates available'
-          $ErrorActionPreference = 'Continue'
-          $num = (& gh issue list --state open --search "`"$title`" in:title" --json number --jq '.[0].number' 2>$null).Trim()
-          if ($pendingCraft.Count -gt 0) {
-            if ($num) {
-              & gh issue edit $num --body-file (Join-Path $env:RUNNER_TEMP 'upstream-report.md')
-              if ($blockedReasons.Count -gt 0) {
-                $blockedText = ($blockedReasons.GetEnumerator() | ForEach-Object { "- **$($_.Key)**: $($_.Value)" }) -join "`n"
-                & gh issue comment $num --body "Upstream Auto-Sync ($stamp UTC): $summaryLine`n`nApps needing manual review:`n$blockedText"
-              }
-            } else {
-              & gh issue create --title $title --body-file (Join-Path $env:RUNNER_TEMP 'upstream-report.md')
+          if (-not $vendorOnly) {
+            # Update GitHub Issue #1 (and post a notification comment when blocked apps remain)
+            $lines = @('| App | State | Imported | Upstream | Local commits | Note |', '|---|---|---|---|---|---|')
+            foreach ($r in $rows) {
+              $note = if ($mergedApps -contains $r.app) { 'auto-synced this run' }
+                      elseif ($blockedReasons.ContainsKey($r.app)) { $blockedReasons[$r.app] }
+                      elseif ($r.app -eq 'craft-launcher' -and $r.state -ne 'up-to-date') { 'customized unified-repo launcher' }
+                      else { '' }
+              $lines += "| $($r.app) | $($r.state) | ``$($r.imported)`` | ``$($r.upstream)`` | $($r.localCommits) | $note |"
             }
-          } elseif ($num) {
-            & gh issue comment $num --body "All 13 Craft apps are now synced to the latest upstream commits ($stamp UTC). Closing."
-            & gh issue close $num
+            $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
+            $summaryLine = if ($mergedApps.Count -gt 0) { "Auto-synced & queued release for: **$($mergedApps -join ', ')**." } else { "No new clean merges this run." }
+            $body = @"
+            Automatic Upstream Sync ($stamp UTC).
+            $summaryLine
+
+            $($lines -join "`n")
+
+            To resolve a conflicted app locally:
+            ``````powershell
+            scripts\upstream-update.ps1 -App <id>
+            ``````
+            See docs/UPSTREAM-SYNC.md and docs/CONFLICTS.md.
+            "@
+            Set-Content -Path (Join-Path $env:RUNNER_TEMP 'upstream-report.md') -Value $body -Encoding UTF8
+
+            $title = 'Upstream updates available'
+            $ErrorActionPreference = 'Continue'
+            $num = (& gh issue list --state open --search "`"$title`" in:title" --json number --jq '.[0].number' 2>$null).Trim()
+            if ($pendingCraft.Count -gt 0) {
+              if ($num) {
+                & gh issue edit $num --body-file (Join-Path $env:RUNNER_TEMP 'upstream-report.md')
+                if ($blockedReasons.Count -gt 0) {
+                  $blockedText = ($blockedReasons.GetEnumerator() | ForEach-Object { "- **$($_.Key)**: $($_.Value)" }) -join "`n"
+                  & gh issue comment $num --body "Upstream Auto-Sync ($stamp UTC): $summaryLine`n`nApps needing manual review:`n$blockedText"
+                }
+              } else {
+                & gh issue create --title $title --body-file (Join-Path $env:RUNNER_TEMP 'upstream-report.md')
+              }
+            } elseif ($num) {
+              & gh issue comment $num --body "All 13 Craft apps are now synced to the latest upstream commits ($stamp UTC). Closing."
+              & gh issue close $num
+            }
+            $ErrorActionPreference = 'Stop'
           }
-          $ErrorActionPreference = 'Stop'

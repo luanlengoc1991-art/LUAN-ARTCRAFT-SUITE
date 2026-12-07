@@ -1,13 +1,6 @@
 {
   "important_notices": {
-    "announcements": [
-      {
-        "id": "upstream-pending-158fecf5d499",
-        "title": "Upstream update needs review (5 app)",
-        "body": "Auto-synced clean apps. Needs conflict/build review: photocraft@4c847b9fe4, vectorcraft@30901a54f6, filmcraft@121dac26d0, lightcraft@fc0c99d0dc, wordcraft@c64dc1a930.",
-        "link": "https://github.com/luanlengoc1991-art/LUAN-ARTCRAFT-SUITE/issues"
-      }
-    ],
+    "announcements": [],
     "alerts": []
   }
 }

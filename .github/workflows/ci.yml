@@ -58,6 +58,11 @@ jobs:
         app: ${{ fromJson(needs.detect.outputs.apps) }}
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
     defaults:
       run:
         working-directory: apps/${{ matrix.app }}
@@ -71,11 +76,29 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
           rustc --version
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/${{ matrix.app }}
           key: ${{ matrix.app }}
+      - name: Fetch craft-i18n catalogs (when pinned)
+        working-directory: .
+        shell: pwsh
+        run: |
+          $revFile = "apps/${{ matrix.app }}/craft-i18n.rev"
+          if (Test-Path $revFile) {
+            $rev = (Get-Content $revFile -Raw).Trim()
+            $dir = Join-Path $env:RUNNER_TEMP 'craft-i18n'
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+            git init $dir
+            git -C $dir remote add origin https://github.com/storytold/craft-i18n.git
+            git -C $dir fetch --depth 1 origin $rev
+            git -C $dir checkout FETCH_HEAD
+            "CRAFT_I18N_DIR=$dir" >> $env:GITHUB_ENV
+            "CRAFT_I18N_REQUIRED=1" >> $env:GITHUB_ENV
+            "Embedded craft-i18n@$rev from $dir"
+          }
       - name: cargo check
         run: cargo check --locked --workspace --all-targets
-      - name: cargo test
-        run: cargo test --locked
+      - name: cargo nextest
+        run: cargo nextest run --locked --workspace --lib --bins --tests
