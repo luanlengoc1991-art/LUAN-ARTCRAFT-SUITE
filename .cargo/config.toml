@@ -361,3 +361,35 @@ replace-with = "vg-winit-3fd7ae64762f"
 
 [source."vg-winit-3fd7ae64762f"]
 directory = "vendor/git/winit-3fd7ae64762f"
+
+[source."git+https://github.com/storytold/acadrust.git?rev=468b9d8e317755209020d5d3f2f1c8a76210c47f"]
+git = "https://github.com/storytold/acadrust.git"
+rev = "468b9d8e317755209020d5d3f2f1c8a76210c47f"
+replace-with = "vg-acadrust-468b9d8e3177"
+
+[source."vg-acadrust-468b9d8e3177"]
+directory = "vendor/git/acadrust-468b9d8e3177"
+
+[source."git+https://github.com/storytold/craft-libs?rev=22334cf00f062aa4a34d8a4a26257e4397f46cb7"]
+git = "https://github.com/storytold/craft-libs"
+rev = "22334cf00f062aa4a34d8a4a26257e4397f46cb7"
+replace-with = "vg-craft-libs-22334cf00f06"
+
+[source."vg-craft-libs-22334cf00f06"]
+directory = "vendor/git/craft-libs-22334cf00f06"
+
+[source."git+https://github.com/storytold/egui.git?rev=6efc317490d9aaac118cd7a2bc9471b0a2eca96d"]
+git = "https://github.com/storytold/egui.git"
+rev = "6efc317490d9aaac118cd7a2bc9471b0a2eca96d"
+replace-with = "vg-egui-6efc317490d9"
+
+[source."vg-egui-6efc317490d9"]
+directory = "vendor/git/egui-6efc317490d9"
+
+[source."git+https://github.com/storytold/winprint.rs?rev=148d4a68ac16b2e8cfae21621ce71163d4747550"]
+git = "https://github.com/storytold/winprint.rs"
+rev = "148d4a68ac16b2e8cfae21621ce71163d4747550"
+replace-with = "vg-winprint.rs-148d4a68ac16"
+
+[source."vg-winprint.rs-148d4a68ac16"]
+directory = "vendor/git/winprint.rs-148d4a68ac16"
