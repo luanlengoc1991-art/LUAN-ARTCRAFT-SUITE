@@ -1,53 +1,320 @@
-# Daily: compare each app's upstream main with config/apps.json and keep ONE issue up to date.
-# Report only. It never pulls, merges or pushes code; syncing is done locally with
-# scripts/upstream-update.ps1 and reviewed by a human.
-name: Upstream check
+# Runs every 6 hours (and on demand):
+# 1. Syncs every Craft app from storytold/<id> that merges cleanly via `git subtree pull --squash`.
+# 2. Vendors any newly pinned git dependencies into `vendor/git/` + `.cargo/config.toml`.
+# 3. Compile-checks built apps on Windows MSVC before merging into `main`.
+# 4. Pushes `main` and triggers `Release` so every machine with ArtCraft Launcher auto-updates.
+# 5. If any app hits a merge conflict or compile error, keeps `main` untouched, updates/comments on
+#    the tracking GitHub Issue, and writes a reminder notice into `config/upstream-status.json` so
+#    ArtCraft Launcher notifies the owner on desktop.
+name: Upstream Auto-Sync
 
 on:
   schedule:
-    - cron: '17 2 * * *'   # 02:17 UTC = 09:17 Vietnam time
+    - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      apps:
+        description: 'Comma-separated app ids to sync/vendor, or "all" (13 Craft apps)'
+        required: false
+        default: all
+      vendor_only:
+        description: 'Only vendor git deps + cargo check + trigger Release for apps already merged on main'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
   issues: write
+  actions: write
+
+concurrency:
+  group: upstream-auto-sync
+  cancel-in-progress: false
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  sync:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
+      - run: git config --global core.longpaths true
       - uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
-      - name: Compare with upstream
-        id: status
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: upstream-auto-sync
+          cache-on-failure: true
+      - name: Auto-sync, vendor, check & notify
         shell: pwsh
         run: |
-          $rows = ./scripts/upstream-status.ps1 -Json | ConvertFrom-Json
-          $updates = @($rows | Where-Object { $_.state -ne 'up-to-date' })
-          $lines = @('| App | State | Imported | Upstream | Local commits |', '|---|---|---|---|---|')
-          foreach ($r in $rows) { $lines += "| $($r.app) | $($r.state) | ``$($r.imported)`` | ``$($r.upstream)`` | $($r.localCommits) |" }
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout main
+          git pull --ff-only origin main
+
+          . ./scripts/lib/common.ps1
+          $manifest = Get-Manifest
+          $inputApps = '${{ inputs.apps }}'.Trim()
+          $vendorOnly = '${{ inputs.vendor_only }}' -eq 'true'
+
+          if ([string]::IsNullOrWhiteSpace($inputApps) -or $inputApps -eq 'all') {
+            # Auto-sync covers all 13 Craft apps; craft-launcher carries unified-repo UI/MCP/Thumbs
+            # customizations and is upgraded deliberately when needed.
+            $targetApps = @($manifest.apps | Where-Object { $_.id -ne 'craft-launcher' } | ForEach-Object { $_.id })
+          } else {
+            $targetApps = Split-AppList @($inputApps)
+          }
+
+          function Prepare-CraftI18n([string] $AppId) {
+            $revFile = "apps/$AppId/craft-i18n.rev"
+            if (Test-Path $revFile) {
+              $rev = (Get-Content $revFile -Raw).Trim()
+              $dir = Join-Path $env:RUNNER_TEMP "craft-i18n-$rev"
+              if (-not (Test-Path (Join-Path $dir '.git'))) {
+                if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+                git init $dir | Out-Null
+                git -C $dir remote add origin https://github.com/storytold/craft-i18n.git
+                git -C $dir fetch --depth 1 origin $rev
+                git -C $dir checkout FETCH_HEAD
+              }
+              $env:CRAFT_I18N_DIR = $dir
+              $env:CRAFT_I18N_REQUIRED = '1'
+            } else {
+              Remove-Item Env:\CRAFT_I18N_DIR -ErrorAction SilentlyContinue
+              Remove-Item Env:\CRAFT_I18N_REQUIRED -ErrorAction SilentlyContinue
+            }
+          }
+
+          function Test-AppCompile($AppObj) {
+            Prepare-CraftI18n $AppObj.id
+            $dir = Get-AppDir $AppObj
+            $args = @('check', '--locked', '--target', 'x86_64-pc-windows-msvc')
+            foreach ($p in $AppObj.build.packages) {
+              if (Test-Path (Join-Path $dir "apps\$p\Cargo.toml")) { $args += @('-p', $p) }
+            }
+            if ($AppObj.build.features.Count -gt 0) {
+              $args += @('--features', ($AppObj.build.features -join ','))
+            }
+            Push-Location $dir
+            try {
+              Write-Host "> cargo $($args -join ' ')" -ForegroundColor Cyan
+              & cargo @args
+              return ($LASTEXITCODE -eq 0)
+            } finally {
+              Pop-Location
+            }
+          }
+
+          $mergedApps = @()
+          $releaseApps = @()
+          $blockedReasons = @{}
+          $tempDir = Join-Path $env:RUNNER_TEMP 'avt'
+
+          if ($vendorOnly) {
+            foreach ($id in $targetApps) {
+              $a = Get-App $id
+              Write-Host "==== Vendoring & checking $id on main ====" -ForegroundColor Cyan
+              & pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/vendor-git-deps.ps1 -Apps $id -Temp $tempDir
+              if ($LASTEXITCODE -ne 0) { throw "vendor-git-deps failed for $id" }
+              git add .cargo/config.toml vendor
+              $staged = @(git diff --cached --name-only)
+              if ($staged.Count -gt 0) {
+                git commit -m "chore($id): vendor git dependencies"
+              }
+              if ($a.build.buildByDefault) {
+                if (-not (Test-AppCompile $a)) {
+                  throw "cargo check failed for $id"
+                }
+                $releaseApps += $id
+              }
+              $mergedApps += $id
+            }
+          } else {
+            foreach ($id in $targetApps) {
+              $a = Get-App $id
+              $line = & git ls-remote $a.upstream.repo "refs/heads/$($a.upstream.branch)" 2>$null
+              $remoteSha = if ($line) { ($line -split '\s+')[0] } else { $null }
+              if (-not $remoteSha) {
+                $blockedReasons[$id] = 'ls-remote failed'
+                continue
+              }
+              if ($remoteSha -eq $a.upstream.importedCommit) {
+                Write-Host "$id is already up-to-date ($($remoteSha.Substring(0,10)))."
+                continue
+              }
+
+              Write-Host "==== Auto-syncing $($a.name) ($($a.upstream.importedCommit.Substring(0,10)) -> $($remoteSha.Substring(0,10))) ====" -ForegroundColor Cyan
+              $ErrorActionPreference = 'Continue'
+              & pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/upstream-update.ps1 -App $id
+              $code = $LASTEXITCODE
+              $ErrorActionPreference = 'Stop'
+              $branch = (git branch --show-current).Trim()
+
+              if ($code -eq 2) {
+                $conflicts = @(git diff --name-only --diff-filter=U)
+                Write-Warning "Conflict in $id ($($conflicts.Count) files). Aborting merge to keep main clean."
+                git merge --abort
+                if ($branch -ne 'main') {
+                  git checkout main
+                  git branch -D $branch
+                }
+                $blockedReasons[$id] = "merge conflict ($($conflicts.Count) file(s))"
+                continue
+              }
+              if ($code -ne 0) {
+                if (Test-Path '.git/MERGE_HEAD') { git merge --abort }
+                if ($branch -ne 'main') {
+                  git checkout main
+                  git branch -D $branch
+                }
+                $blockedReasons[$id] = "upstream-update exit $code"
+                continue
+              }
+
+              $ErrorActionPreference = 'Continue'
+              & pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/vendor-git-deps.ps1 -Apps $id -Temp $tempDir
+              $vCode = $LASTEXITCODE
+              $ErrorActionPreference = 'Stop'
+              if ($vCode -ne 0) {
+                Write-Warning "vendor-git-deps failed for $id"
+                git checkout main
+                git branch -D $branch
+                $blockedReasons[$id] = "vendor-git-deps exit $vCode"
+                continue
+              }
+              git add .cargo/config.toml vendor
+              $staged = @(git diff --cached --name-only)
+              if ($staged.Count -gt 0) {
+                git commit -m "chore($id): vendor git dependencies pinned by upstream"
+              }
+
+              if ($a.build.buildByDefault) {
+                $ErrorActionPreference = 'Continue'
+                $ok = Test-AppCompile $a
+                $ErrorActionPreference = 'Stop'
+                if (-not $ok) {
+                  Write-Warning "Compile check failed for $id; skipping merge."
+                  git checkout main
+                  git branch -D $branch
+                  $blockedReasons[$id] = 'compile check failed'
+                  continue
+                }
+              }
+
+              git checkout main
+              git merge --no-ff -m "Merge $branch" $branch
+              git branch -D $branch
+              $mergedApps += $id
+              if ($a.build.buildByDefault) {
+                $releaseApps += $id
+              }
+            }
+          }
+
+          # Recompute full upstream status across all apps for Issue #1 and Launcher reminder JSON
+          $ErrorActionPreference = 'Continue'
+          $rowsRaw = ./scripts/upstream-status.ps1 -Json
+          $ErrorActionPreference = 'Stop'
+          $rows = @($rowsRaw | ConvertFrom-Json)
+          $pendingCraft = @($rows | Where-Object { $_.app -ne 'craft-launcher' -and $_.state -ne 'up-to-date' })
+
+          $announcements = @()
+          if ($pendingCraft.Count -gt 0) {
+            $sigSource = ($pendingCraft | Sort-Object app | ForEach-Object { "$($_.app):$($_.upstream)" }) -join '|'
+            $shaBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sigSource))
+            $sig = ([BitConverter]::ToString($shaBytes) -replace '-', '').Substring(0, 12).ToLower()
+            $details = @($pendingCraft | ForEach-Object {
+              $why = if ($blockedReasons.ContainsKey($_.app)) { " ($($blockedReasons[$_.app]))" } else { '' }
+              "$($_.app)@$($_.upstream)$why"
+            })
+            $announcements += [ordered]@{
+              id = "upstream-pending-$sig"
+              title = "Upstream update needs review ($($pendingCraft.Count) app)"
+              body = "Auto-synced clean apps. Needs conflict/build review: $($details -join ', ')."
+              link = "https://github.com/$env:GITHUB_REPOSITORY/issues"
+            }
+          }
+
+          $statusObj = [ordered]@{
+            important_notices = [ordered]@{
+              announcements = [object[]]$announcements
+              alerts = [object[]]@()
+            }
+          }
+          $statusJson = ($statusObj | ConvertTo-Json -Depth 6) + "`n"
+          $statusPath = Join-Path (Get-Location) 'config\upstream-status.json'
+          $oldJson = if (Test-Path $statusPath) { [System.IO.File]::ReadAllText($statusPath) } else { '' }
+          if (($oldJson -replace "`r`n", "`n") -ne ($statusJson -replace "`r`n", "`n")) {
+            [System.IO.File]::WriteAllText($statusPath, ($statusJson -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
+            git add config/upstream-status.json
+            git commit -m "chore(upstream): update launcher upstream status notices"
+          }
+
+          $ahead = (git rev-list --count origin/main..HEAD).Trim()
+          if ([int]$ahead -gt 0) {
+            Write-Host "Pushing $ahead commit(s) to origin/main..." -ForegroundColor Green
+            git push origin main
+          }
+
+          $releaseApps = @($releaseApps | Select-Object -Unique)
+          if ($releaseApps.Count -gt 0) {
+            $csv = $releaseApps -join ','
+            Write-Host "Triggering Release workflow for: $csv" -ForegroundColor Green
+            gh workflow run release.yml -f apps="$csv"
+            gh workflow run ci.yml -f apps="$csv"
+          }
+
+          # Update GitHub Issue #1 (and post a notification comment when blocked apps remain)
+          $lines = @('| App | State | Imported | Upstream | Local commits | Note |', '|---|---|---|---|---|---|')
+          foreach ($r in $rows) {
+            $note = if ($mergedApps -contains $r.app) { 'auto-synced this run' }
+                    elseif ($blockedReasons.ContainsKey($r.app)) { $blockedReasons[$r.app] }
+                    elseif ($r.app -eq 'craft-launcher' -and $r.state -ne 'up-to-date') { 'customized unified-repo launcher' }
+                    else { '' }
+            $lines += "| $($r.app) | $($r.state) | ``$($r.imported)`` | ``$($r.upstream)`` | $($r.localCommits) | $note |"
+          }
+          $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
+          $summaryLine = if ($mergedApps.Count -gt 0) { "Auto-synced & queued release for: **$($mergedApps -join ', ')**." } else { "No new clean merges this run." }
           $body = @"
-          Automatic daily check ($(Get-Date -Format 'yyyy-MM-dd HH:mm') UTC). Nothing was merged.
+          Automatic Upstream Sync ($stamp UTC).
+          $summaryLine
 
           $($lines -join "`n")
 
-          To sync one app locally (creates a review branch, stops on conflicts):
+          To resolve a conflicted app locally:
           ``````powershell
-          scripts\upstream-update.ps1 -App <id> -DryRun
           scripts\upstream-update.ps1 -App <id>
           ``````
-          See docs/UPSTREAM-SYNC.md.
+          See docs/UPSTREAM-SYNC.md and docs/CONFLICTS.md.
           "@
-          Set-Content -Path upstream-report.md -Value $body
-          "count=$($updates.Count)" >> $env:GITHUB_OUTPUT
-          Get-Content upstream-report.md
-      - name: Open or update issue
-        if: steps.status.outputs.count != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          title="Upstream updates available"
-          num=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
-          if [ -n "$num" ]; then gh issue edit "$num" --body-file upstream-report.md
-          else gh issue create --title "$title" --body-file upstream-report.md; fi
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP 'upstream-report.md') -Value $body -Encoding UTF8
+
+          $title = 'Upstream updates available'
+          $ErrorActionPreference = 'Continue'
+          $num = (& gh issue list --state open --search "`"$title`" in:title" --json number --jq '.[0].number' 2>$null).Trim()
+          if ($pendingCraft.Count -gt 0) {
+            if ($num) {
+              & gh issue edit $num --body-file (Join-Path $env:RUNNER_TEMP 'upstream-report.md')
+              if ($blockedReasons.Count -gt 0) {
+                $blockedText = ($blockedReasons.GetEnumerator() | ForEach-Object { "- **$($_.Key)**: $($_.Value)" }) -join "`n"
+                & gh issue comment $num --body "Upstream Auto-Sync ($stamp UTC): $summaryLine`n`nApps needing manual review:`n$blockedText"
+              }
+            } else {
+              & gh issue create --title $title --body-file (Join-Path $env:RUNNER_TEMP 'upstream-report.md')
+            }
+          } elseif ($num) {
+            & gh issue comment $num --body "All 13 Craft apps are now synced to the latest upstream commits ($stamp UTC). Closing."
+            & gh issue close $num
+          }
+          $ErrorActionPreference = 'Stop'
