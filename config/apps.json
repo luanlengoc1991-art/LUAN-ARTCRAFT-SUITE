@@ -98,7 +98,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/filmcraft.git",
         "branch": "main",
-        "importedCommit": "832a0be41c4c5fd919f9a2cbb3f21c34b1d19187",
+        "importedCommit": "1ccb462c1277cb9cfbdc9bdfbdcc0df322258dcb",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
