@@ -140,7 +140,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/lightcraft.git",
         "branch": "main",
-        "importedCommit": "457615b79313d6465da2aef4309cce6ed091101f",
+        "importedCommit": "b85f17af5f4c2cbd30f960529752a591e95ed5b0",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
