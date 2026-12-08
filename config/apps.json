@@ -535,7 +535,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/gridcraft.git",
         "branch": "main",
-        "importedCommit": "a812c9427077acb7595f4c04c500e352e6eff9b5",
+        "importedCommit": "eef35f26a652164e19b9ced247fd9e4b6abd1b77",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
