@@ -200,7 +200,8 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   anywhere else in the engine, so a command added later is covered too. That is `open_file` (and the
   `variables` file it may name), `save_file`, `export {path}`, and through `run_command` / `batch`
   every command that names a file: `file.open`, `file.openRecent` (recent files outside the roots
-  are never listed, opened, removed or named: `index` counts the files listed), `file.import`,
+  are never listed, opened, removed or named: `index` counts the files listed), `file.reopenClosed`
+  (closed files outside the roots are passed over, never opened or named), `file.import`,
   `file.placeImage`, `image.place`, `file.save`, `file.saveAs`, `file.revert`, `file.recover`,
   `file.export`, `file.exportSvg`, `file.exportLayers` (and the folders it makes), `file.exportFramesPdf`, `file.exportPrototypeHtml`, the images and variables JSON read next to an imported REST API
   file, `library.add` and the library files open documents link to, `variable.import` /
@@ -452,9 +453,10 @@ whatever FigCraft's settings say, as above.
   channel take them too. Effects passed through the MCP tools may use hex `color` strings as well.
 - **Blend modes**: `blend` on a layer (`node.set`) or a paint (`fill.set` / `stroke.set`) is a
   menu label or CSS keyword (`"Normal"`, `"pass through"`, `"multiply"`, `"plusDarker"`, ...;
-  `normal` is Normal). Groups and frames start as pass-through: their children blend with what is
-  behind them, through clipping too (SVG exports put a clipping frame's clip on what it holds, since
-  a clipped group would isolate it); Normal blends the children among themselves first (SVG
+  `normal` is Normal). Every layer starts as pass-through: a shape's or text's blended paints blend
+  with what is behind the layer, and a group's or frame's children with what is behind it, through
+  clipping too (SVG exports put a clipping frame's clip on what it holds, since a clipped group
+  would isolate it); Normal blends the paints and children among themselves first (SVG
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
@@ -572,6 +574,15 @@ whatever FigCraft's settings say, as above.
   vector layers centred on the point (default: the middle of the view), `size` px wide (default
   24) and drawn in `color` (default black), and selects it (`{id}`). Variants: Phosphor
   `regular`, `thin`, `light`, `bold`, `fill`, `duotone`; Bootstrap `regular`, `fill`.
+  `icons.sketch {strokes, query?, library?, variant?, limit?}` finds icons by drawing: `strokes` is
+  a list of strokes, each a list of points `[x, y]` or `{x, y}` (any units, y down, at most 20000
+  points), and the answer is the icons ranked by how like the drawing their shape is
+  (`{icons: [{library, variant, name, score}], total}`, `score` from 0 to 1, default limit 50).
+  Where and how big the drawing is doesn't matter; it is compared on a 32 × 32 grid with each
+  icon's outline, so a drawn outline also finds a filled icon. It matches shape only: a rotated or
+  mirrored drawing doesn't find the upright icon, and stroke order and direction are ignored. An
+  empty drawing or a single dot is refused. The first sketch search of a library's variant renders
+  each of its icons once (a second or so); later ones reuse that.
 - **Wrap style** (`auto`, `balance`, `pretty`) works at three levels: `wrapStyle` on `node.set`
   sets the layer (every paragraph); with `start`/`end` it sets the paragraphs those chars touch,
   and a paragraph's own style beats the layer's. `text.wrapStyle` sets the selected paragraphs while
@@ -664,9 +675,9 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
-| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
+| `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
-| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
+| `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
@@ -934,6 +945,46 @@ one undo step and returns the ids it made:
   in that order at once. Another map's node, a node under it and an index out of range are refused.
   One undo step. The outline's Tab, Shift+Tab, Alt+Up, Alt+Down and row drags run it, and so does
   a node dragged onto another node or between two siblings on the canvas.
+- `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
+  selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
+  (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
+  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under it. Unfolded, they show again where the layout puts them, and a fold made further down
+  stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
+  and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
+  the folded node (`keptHidden`) and stays hidden when it unfolds. A folded-away layer shown or
+  hidden while folded (`object.toggleVisible`, `object.hideOthers`, `node.set {visible}`) stays
+  hidden until the fold opens, then shows or stays hidden as asked. Deleting a folded node shows
+  what hung under it, except what was hidden by hand. A folded node left with nothing under it (its
+  last branch deleted) unfolds, and what it hid shows. The outline still lists folded nodes and moves them. A child added
+  under a folded node, or a node in sight moved there, unfolds it; a selection inside what folds
+  away moves to the node. One undo step. With the Move tool a selected node with nodes under it
+  shows a fold toggle at the edge its branches leave from, and a folded node shows its count there,
+  which unfolds it.
+- `board.mindMapPaste {id?, text, relation?}` → `{ids, more}`: one topic per non-empty line of
+  `text`, in order, added through `board.mindMapAdd` to the given (or selected, or edited) node: as
+  its last children (`relation: child`, the default for a selected node and always for a first
+  node) or right after it (`relation: sibling`, the default while typing in it). A line indented
+  further than the line above it (a tab or two spaces a step) hangs under that line; leading `-`,
+  `*`, `•`, `1.` and `1)` markers and blank lines are dropped. Text with fewer than two topics is
+  refused (it pastes as text), and so is a list that would nest deeper than 64 levels below the
+  map's first node or with a line longer than the 500 characters a topic holds (nothing is cut
+  short); at most 200 topics are added, `more` saying the rest was left out. On a first node with
+  children on both sides, all the top-level topics go on its left after the children there, so
+  they come last in outline order, in order.
+  The new topics are selected. One undo step. Pasting a list while a mind map node is selected or
+  being typed in runs it.
+- `board.mindMapImage {id?, data | path | image}` → `{id, image, hash, width, height}`: the given (or
+  selected, or edited) node shows a picture above its text, both centred, 8 apart, the picture's
+  corners rounded 8: `data` (base64) or `path` of an image file, or `image`, the hash of an image the
+  file already holds. Its longest side is at most 240 (a smaller picture keeps its size). It takes
+  the place of a picture the node had (`image` is the picture's layer, a rectangle filled with it).
+  The node grows to hold the picture (keeping its middle where the map grows sideways, so its
+  siblings keep their order), and the map lays itself out around it in every layout. One undo step. Pasting an image while a node is selected or being typed in, or
+  letting an image file go on the selected node, runs it; so does the node bar's Layout ▸ Image….
+- `board.mindMapRemoveImage {id?}` → `{id, removed}`: the node's picture goes and the node is its text
+  alone again (keeping its middle where the map grows sideways); the map lays itself out again. A node with no picture is refused.
+  One undo step (the node bar's Layout ▸ Remove image).
 - `board.codeBlock {x?, y?, language?, text?, width?, parent?, edit?}` → `{id, text, language}`: a code
   block (`codeBlock` with its `language`): a dark panel holding monospace text (Liberation Mono 16 on a
   24 line where it is embedded or installed). `language` is `bash cpp css go graphql html javascript json
@@ -955,6 +1006,12 @@ one undo step and returns the ids it made:
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
   wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`.
+  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or`)
+  and shrinks back to the height it was given. A height given shorter than the text is kept, the text
+  cut off with an ellipsis, and typing doesn't grow it. Text set to
+  truncate (`textAutoResize`) is left as it is.
+- `board.fitShape {ids?}` → `{ids}`: shapes with text (default the selection) made shorter than their
+  text fit it again and go on growing as they are typed in; anything that isn't a shape with text refuses.
 - `board.connector {from, to, fromSide?, toSide?, fromAt?, toAt?, style?: straight|elbow|curved, startCap?, endCap?, label?}`
   → `{id, label?}`: `from`/`to` are layer ids or `{x, y}` page points; sides are `auto` (the side
   facing the other end) or `top right bottom left`; `fromAt`/`toAt` are `[x, y]` fractions of the
@@ -1335,6 +1392,9 @@ held while dragging turns the object snapping off.
 
 Dash caps: `node.set {dashCap}` takes `none`, `round` or `square` for both ends of every dash of a
 dashed stroke, and `null` clears it (dashes then take `startCap` and `endCap`, the default).
+Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
+strokes too: a dash running through a point draws that point's join there, and a dash at the start
+or end of an open path takes that point's cap; every other dash end keeps the dash cap.
 
 Variable width strokes: `stroke.widthProfile {ids?, preset?: uniform|wedge|taper|eye|rounded|pinch,
 points?: [[t, scale], ...]}` (also `node.set {widthProfile}`; `t` runs 0–1 along each subpath by
@@ -1370,7 +1430,12 @@ Alt, Shift and Cmd, all held and no others) or a controller button (`key: "Gamep
 followed by `A`, `B`, `X`, `Y`, `LB`, `RB`, `LT`, `RT`, `View`, `Menu`, `LS`, `RS`, `Up`, `Down`,
 `Left`, `Right` or `Home`: the standard layout, face buttons by position), which the player reads
 from controllers on Windows and in the browser and which the control channel presses with
-`ui.input {events: [{gamepad: "A"}]}`. Widgets react to clicks in the player, on its own copy of
+`ui.input {events: [{gamepad: "A"}]}`. `{type: "keyRelease", key}` takes the same keys and fires
+as the key or button comes back up. On either, `delayMs` is a hold time (up to 600000): a press
+fires once the key has been held that long (letting go sooner cancels it) and a release only when
+it was held at least that long; without one, a press fires as the key goes down and a release
+whenever it comes up. `ui.input` holds a key or button down with `pressed: true` and lets it go
+with `pressed: false` (`{gamepad: "A", pressed: true}`). Widgets react to clicks in the player, on its own copy of
 the file (see [plugins.md](plugins.md)). In the player, an "on drag" trigger with a move, push
 or slide animation starts only for a drag that way, and the animation follows the pointer until it
 lets go; spring easings play until they settle (their duration follows from the spring, not
@@ -1679,6 +1744,16 @@ a subtracted hole reaches what's behind it); while the group or one of its opera
 operands are hit instead, so each can be picked. `bool.flatten` bakes the result. Only the operands from the edited one up are
 recombined during a drag (`figcraft_render::boolean`; timed by `cargo xtask bench`).
 
+`bool.subtractEach` / `bool.intersectEach {ids?}` take two or more layers, none inside another, and
+let the topmost cut each of the others in a new boolean group of its own (a copy of it for all but
+the layer right beneath it), in that layer's place (its frame or group and stacking order, its mask
+role, auto layout sizing and constraints) and painted like it (fills, or the default shape fill
+when it has none, strokes, effects, opacity and blend; in an outer boolean group it keeps how the
+layer combined there). A plain group is cut layer by layer, so its layers keep their colours; its
+hidden layers stay as they are. One undo step; the new groups are returned as `ids` and, when on
+the current page, selected. Fewer than two layers (after dropping layers inside other selected ones)
+are refused.
+
 ### Shape builder
 
 The selected shapes' outlines split the canvas into regions (areas covered by the same shapes).
@@ -1877,11 +1952,16 @@ string variable.
 Comment threads live in the file, pinned to a page point or to a layer (`anchor`: a node id, or
 `true` for the innermost frame under the point) so they move with it; when the layer is deleted the
 pin stays where it was, on the nearest surviving parent. Driven with `run_command`:
-`comment.add {x, y, text, page?, anchor?}` (returns `{id, link}`), `comment.reply {id, text}`,
+`comment.add {x, y, text, page?, anchor?, width?, height?}` (returns `{id, link}`; with `width` and
+`height`, both positive and given together, an area comment on the page rectangle from `x, y`, its
+top-left corner and where the pin sits, that size; `anchor: true` then pins it to the innermost frame
+under the rectangle's middle, and the rectangle keeps its place and shape on the page whatever that
+frame's rotation or scale), `comment.reply {id, text}`,
 `comment.edit {id, text, reply?}` and `comment.delete {id, reply?}` (a message is the thread's
 first one, or `reply`: an index into its replies; deleting the first message deletes the thread),
 `comment.react {id, emoji, reply?, on?}` (toggles your reaction), `comment.resolve {id, resolved?}`,
-`comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`).
+`comment.move {id, x, y, anchor?}` (pins it to the frame under the new point unless `anchor: false`;
+an area comment's rectangle moves along with its pin, unchanged on the page).
 An agent comments under its own name, never the user's: every command an MCP client runs acts as
 that client's name from `initialize` (`clientInfo.title`, else `clientInfo.name`) with " (agent)"
 after it, e.g. "Claude (agent)", or "AI agent" when the client gave none. Its messages, reactions
@@ -1902,7 +1982,9 @@ reacted, and every name a message @mentions, once each in any case; and, as `you
 Read state is kept per name: a new message is unread for everyone but its author;
 `comment.markRead {id? | link?, read?}` marks one thread (or, without `id`, all of them) read or
 unread (not an undo step). `comment.list {page? | "all", filter? (all|open|resolved|mine|unread),
-sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `frame`/`frameName`,
+sort? (date|page), query?, frame?, mentions?}` returns the threads with their position, `area`
+(an area comment's `{width, height, corners}`: its side lengths and its four corners from the pin's,
+page units; null for a comment on a point), `frame`/`frameName`,
 `pageName`, `unread`, `link` and replies (with `edited` times and `reactions`). Each message, the
 first and every reply, has `mentions`: the names it @mentions by the rule the app highlights them
 with, `{name, known, you}` each. `known` means the file's people (`comment.people`, or you) have
@@ -1915,10 +1997,12 @@ those `mentions` report it, combined with the other filters: `{"mentions": "Clau
 "Ada", when the file knows Ada Lovelace; a name nobody in the file has can still be several words
 (`"Zoe Smith"` finds `@Zoe Smith`). Links are
 `figcraft://comment/<id>`: `comment.link {id}` returns one, `comment.open {id | link, view?}` goes
-to its page, zooms to its frame (`fit`, the default; `center` keeps the zoom; `keep` doesn't move)
+to its page, zooms to its frame (`fit`, the default, takes an area comment's whole region in too;
+`center` keeps the zoom, centring an area comment's region and zooming out only when it doesn't
+fit; `keep` doesn't move)
 and opens it in the app, and `comment.next {id?, dir?, …list params}` (`mentions` too) steps to the
 next or previous thread of a list the same way. Both return the thread as `comment.list` lists it,
-with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins. Comment ids made in
+with each message's `mentions`. `comment.zoom {ids}` zooms in on a group of pins (their pins only, not an area comment's region). Comment ids made in
 a live session are large numbers (their creator's id space): pass them back as given.
 
 An agent can read every open thread as one resource (`figcraft://comments`) or call
@@ -1955,6 +2039,13 @@ design it replaces is first kept as an autosave unless a version of it was just 
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
 `version.duplicate {id | index}` (opens the version as a new document tab).
+`version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
+version id or index, or `"current"` (the default for `to`: the file as it is now, also while
+another version is shown). It returns `{name, from, to, changed, added, removed, modified,
+truncated, changes}`, where `from` and `to` are the versions as `version.list` lists them (`null`
+for the current file) and each change is a layer added, removed or changed, page by page (`depth`
+0 is a page), with its property changes as Inspect formats them (`width 120 → 136`), like
+`dev.compare`. `show: true` opens the compare window in the app, side by side or overlaid.
 `version.preview {id | index}` shows a version in place of the document, read-only: edits, undo and
 gestures are refused until `version.restore` keeps it or `version.exitPreview` goes back. Saving,
 closing or saving a version ends the preview first, and `version.list` marks the shown version
@@ -2593,13 +2684,15 @@ unbinds): `fill` or `fills/<i>/color` and `fills/<i>/stops/<j>/color` on a paint
 `letterSpacing`, `fontWeight` (numbers; a weight picks the family's face nearest it and sets the
 `wght` axis of a variable font), `fontFamily`, `fontStyle` (strings; a bound weight and a bound style
 name replace each other) on a text style. Each layer using the style shows the
-field in its own modes and stays linked; `style.list` gives a style's `bound` map.
+field in its own modes and stays linked; `style.list` gives a style's `bound` map. With `library`
+(an enabled library), `variable` is one that library publishes: it is copied in as a linked,
+read-only copy and the style binds that copy, in one step.
 
 `effect.add {ids?, type? | effect?}` adds an effect (`dropShadow`, `innerShadow`, `layerBlur`,
-`backgroundBlur`, `noise`, `texture`, `glass`) with its defaults, or the full `effect` object;
+`backgroundBlur`, `noise`, `texture`, `glass`, `shader`) with its defaults, or the full `effect` object;
 `effect.set {ids?, index, effect}` replaces one. A layer paints its drop shadows first, then its
 fills, inner shadows, children and strokes (strokes draw over inner shadows), with layer blur,
-noise and texture over the result. A group has no outline of its own: its inner shadows are cast
+noise, texture and shader over the result. A group has no outline of its own: its inner shadows are cast
 from around what its layers draw together, over them, and its background blur and glass show
 through the outlines of its layers.
 
@@ -2611,10 +2704,21 @@ through the outlines of its layers.
   10,000. In the app, the Design panel's blur row picks Uniform or Progressive, and while a
   progressive blur's settings are open its start and end points are handles on the canvas.
   Generated CSS leaves progressive blurs out (CSS blurs are uniform); Inspect lists the ramp.
+- **Shader** (`shader`) draws a generated pattern over the layer's pixels, from `color` to
+  `secondary` (each with its opacity) with the shader's `blend` mode, within the layer's own
+  coverage (it changes colours, not opacity: a translucent fill or a soft edge stays as it was): `pattern` is `waves`
+  (parallel bands), `rings` (around the layer's centre), `swirl` (three arms turning round the
+  centre) or `plasma` (overlapping waves); `scale` is one period in document units (0.5–10,000)
+  and `angle` turns the pattern clockwise in degrees. The pattern is in the layer's own
+  coordinates: it moves, turns and scales with the layer, and scaling the layer scales `scale`.
+  For example `{"type": "shader", "pattern": "rings", "scale": 24, "color": "#3366FF80",
+  "secondary": "#FF5A9980"}`. Over a background blur or glass in the same layer it recolours them
+  too; PDF and SVG then embed the layer with them in it, as one image. Generated CSS and `.fig`
+  export leave it out with a note.
 - **Exports:** PNG, PDF and SVG draw the same pixels as the canvas. PDF and SVG keep layers vector
   and embed images for what vectors can't show: background blur and glass (from what lies under
-  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise and texture
-  in PDF; noise grains (an image over the vector layer), texture and progressive layer blur (the
+  the layer: on the page in PDF, among the exported layers in SVG), layer blur, noise, texture and shader
+  in PDF; noise grains (an image over the vector layer), texture, shader and progressive layer blur (the
   layer whole) in SVG, where uniform layer blur and shadows stay SVG filters.
 - **PDF for print:** a bleed grows each page by that much on every side and shows what lies past
   the frame there (the frame's fills reach out to the bleed edge with gradients and images in
@@ -2642,7 +2746,12 @@ through the outlines of its layers.
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
   from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
   path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
-  flattens them; dashes don't apply to brushes.
+  flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
+  but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
+  point's join on the outside of a bend there, on each strand of the brush and as far out as the
+  brush is wide there, and a point's cap where an open path starts or ends on it, as wide as the
+  brush is at that end (a pointed end, as the taper's, stays pointed). A scatter brush draws no joins,
+  and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,

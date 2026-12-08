@@ -386,13 +386,14 @@ popovers and fields (`ui.pointer` and `ui.key` drive the canvas tools and shortc
 `events` is a list of `{move: [x, y]}`, `{down: [x, y], button?: "secondary"}`,
 `{up: [x, y], button?}`, `{touch: [x, y], phase: "start" | "move" | "end", finger?}` (a finger on
 a touch screen, 0 by default; finger 0 also moves, presses and lifts the pointer, which then goes
-away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?}` (pressed and released; egui key names
-such as `ArrowLeft`, `Escape`, `A`), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
+away, as a touch screen does), `{key, shift?, alt?, cmd?, ctrl?, pressed?}` (pressed and released; egui key names
+such as `ArrowLeft`, `Escape`, `A`; `pressed: true` only puts the key down and `pressed: false` only
+lets it go, to hold it for a key/gamepad trigger's hold time), `{text}` (typed text), `{scroll: [dx, dy], shift?, alt?, cmd?, ctrl?}`
 (a mouse wheel at the pointer: the content moves by that many points, so a negative `dy` scrolls down)
 `{leave: true}` (the pointer left the window), `{hold: {alt?, shift?, cmd?, ctrl?}}` (keep those modifier
 keys down for the frames that follow, e.g. Alt while dragging a component from the Assets panel onto
-an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0}` (a
-controller button pressed in the prototype playing, the presenter's or else the preview pane's: a
+an instance to swap it; all false releases them) and `{gamepad: "A" | "Gamepad A" | 0, pressed?}` (a
+controller button pressed and released in the prototype playing (`pressed` as for keys), the presenter's or else the preview pane's: a
 short name, a key/gamepad trigger's name or a standard layout index 0–16; an error when no prototype
 plays); positions are window points. As for `ui.key`, `cmd` is Cmd on macOS and Ctrl elsewhere, and
 on macOS `ctrl` is the separate Control key. Events of one call
@@ -411,7 +412,7 @@ file; a batch whose file changed before a frame took it is not applied, and its 
 
 Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{ok, lastError}`.
 
-### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, notices?}`
+### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
 Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
 `home` (bool), `homeSection` (`recents`, `online` or `templates`: which section the home screen shows, as `ui.inspect` reports it; opening
@@ -446,7 +447,7 @@ Prototype panel; `null` closes it), `contextMenu` (`[sx, sy]`: right-click the c
 point, selecting what is under it (with `cmd: true`, the nested layer) and opening the context menu;
 `null` closes it), `contextSelectLayer` (bool: open the context menu's Select layer submenu, which
 lists every layer under the click). Comments: `commentOpen` (a thread id opens its popover, `null`
-closes it), `commentDraft` (`{x, y}`: start a new comment there), `commentFilter`
+closes it), `commentDraft` (`{x, y, width?, height?}`: start a new comment there; with `width` and `height`, both positive, on the page rectangle from `x, y`, its top-left corner, as a drag with the Comment tool does; `ui.inspect` reports the open draft's region as `comments.draftArea`, `[width, height]` or null), `commentFilter`
 (`open|resolved|mine|unread|all`: what the Comments panel and the pins show), `commentSort`
 (`date|page`), `commentSearch` (the panel's search text), `commentReply` (the open thread's reply
 text, focused with the cursor at its end: an `@` there shows the mention picker), `commentEdit` (a
@@ -456,7 +457,7 @@ frame or section id opens the Compare changes view, like `dev.compare {id, show:
 true}`; `null` closes it) with `devCompareVersion` (a version id to compare with; `null`: when it
 was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
-the annotations the canvas shows). `resetFrameStats` (true: start `framesDrawn`,
+the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids, left out or `null` for the current file, opens the window comparing two versions, like `version.compare {from, to, show: true}`; `null` closes it) with `versionCompareMode` (`sideBySide|overlay`). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
 refused in a view-only window, which has no tab bar; false closes it and marks every message read,
 `"clear"` empties it). Returns `ui.inspect` (which reports `stylePicker`,
@@ -595,6 +596,12 @@ app. It is opt-in: the page installs `window.figcraft` only when its URL has a `
 | `figcraft.openFile(name, bytes)` | runs `file.open` with the bytes as `data` and resolves with its result |
 | `figcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
 | `figcraft.files()` / `figcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
+
+A document a host page opened (`?host=parent` or `data-host="page"`, see `packaging/web/README.md`)
+has no path in the browser: `file.save` with no `path` then saves it as the user's Save does, handing
+it to the page as `figcraft:save` under the page's file name. It resolves with the save's `name` and
+`saved` (`pending: true` while a confirmed save waits for the page), or rejects when it wasn't handed
+over.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.

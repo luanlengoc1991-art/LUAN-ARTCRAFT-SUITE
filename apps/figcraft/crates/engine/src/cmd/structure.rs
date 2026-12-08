@@ -69,6 +69,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("bool.subtract", "Subtract selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.subtract", p, BoolOp::Subtract)),
         spec!("bool.intersect", "Intersect selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.intersect", p, BoolOp::Intersect)),
         spec!("bool.exclude", "Exclude selection", BOOL_PARAMS, true, |s, p| crate::booleans::apply(s, "bool.exclude", p, BoolOp::Exclude)),
+        spec!("bool.subtractEach", "Subtract top layer from each", BOOL_EACH_PARAMS, true, |s, p| {
+            crate::booleans::apply_each(s, "bool.subtractEach", p, BoolOp::Subtract)
+        }),
+        spec!("bool.intersectEach", "Intersect each with top layer", BOOL_EACH_PARAMS, true, |s, p| {
+            crate::booleans::apply_each(s, "bool.intersectEach", p, BoolOp::Intersect)
+        }),
         spec!("bool.flatten", "Flatten boolean", "{ids?}", true, flatten),
         spec!("vector.flatten", "Flatten", "{ids?}", true, flatten),
         spec!("vector.outlineStroke", "Outline stroke", "{ids?}", true, outline_stroke),
@@ -181,10 +187,20 @@ const SECTION_PAD: f64 = 40.0;
 
 /// What the boolean commands do with what they're given.
 const BOOL_PARAMS: &str = "{ids?} — layers inside boolean groups: sets their own operation (how each combines with the operands below it); one boolean group: sets its operation (every operand follows it); otherwise wraps the layers in a new boolean group";
+const BOOL_EACH_PARAMS: &str = "{ids?} (two or more layers: the topmost one cuts each of the others in its own new boolean group, which takes that layer's place and keeps its look and opacity; a plain group is cut layer by layer, a frame or anything else as one layer)";
 
 /// Wrap the selection in a new boolean group doing `op`.
 pub(crate) fn wrap_boolean(s: &mut Session, p: &Value, cmd: &str, op: BoolOp) -> Result<Value> {
     wrap(s, p, cmd, Wrap::Bool(op))
+}
+
+/// Boolean group `g` paints like `source`: its fills (the default shape fill when it has none),
+/// strokes and effects.
+pub(crate) fn take_look(g: &mut Node, source: &Node) {
+    g.fills = if source.fills.is_empty() { vec![Paint::solid(Color::DEFAULT_SHAPE)] } else { source.fills.clone() };
+    g.strokes = source.strokes.clone();
+    g.stroke = source.stroke.clone();
+    g.effects = source.effects.clone();
 }
 
 /// Wrap the selection in a new container at the topmost selected layer's place. Errors name `cmd`,
@@ -235,12 +251,8 @@ fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
         // A boolean group looks like its top layer; a subtraction like the bottom one it cuts.
         let source = if op == BoolOp::Subtract { ids.first() } else { ids.last() };
         if let Some(first) = source.and_then(|i| doc.node(*i)) {
-            g.fills = if first.fills.is_empty() { vec![Paint::solid(Color::DEFAULT_SHAPE)] } else { first.fills.clone() };
-            g.strokes = first.strokes.clone();
-            g.stroke = first.stroke.clone();
-            g.effects = first.effects.clone();
+            take_look(&mut g, first);
         }
-        g.blend = figcraft_color::BlendMode::Normal;
     }
     if let Wrap::Frame = w {
         g.clip = true;
@@ -400,6 +412,14 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         n.is_mask = !n.is_mask;
         return ok();
     }
+    // Every layer a mask already: the toggle takes them all off (the button's Release mask, #3234).
+    if releases_mask(s.doc()?, &ids) {
+        let doc = s.doc_mut()?;
+        for i in ids {
+            doc.get_mut(i)?.is_mask = false;
+        }
+        return ok();
+    }
     // Group, then the bottom-most child is the mask.
     let r = wrap(s, &json!({"ids": ids, "name": "Mask group"}), "object.mask", Wrap::Group)?;
     let gid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("group failed".into()))?;
@@ -408,6 +428,12 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
         doc.get_mut(first)?.is_mask = true;
     }
     Ok(r)
+}
+
+/// Whether the mask button turns into "Release mask" for `ids`: every one of them is a mask
+/// already, so the button shows as on and takes the masks off instead of masking again.
+pub fn releases_mask(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.is_mask))
 }
 
 /// The outline of a node in its parent's space (shapes, text, booleans, groups).
@@ -459,7 +485,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         v.stroke = StrokeProps { align: StrokeAlign::Center, sides: None, ..f.stroke.clone() };
         v.effects = f.effects.clone();
         v.opacity = f.opacity;
-        v.blend = if matches!(f.blend, figcraft_color::BlendMode::PassThrough) { figcraft_color::BlendMode::Normal } else { f.blend };
+        v.blend = f.blend;
     }
     doc.insert(v, parent, index)?;
     for i in &ids {
