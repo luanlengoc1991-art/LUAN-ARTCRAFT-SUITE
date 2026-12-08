@@ -507,6 +507,9 @@ pub struct Node {
     /// How a mask masks: by its alpha, its outline, or its luminance.
     #[serde(default, skip_serializing_if = "MaskType::is_alpha")]
     pub mask_type: MaskType,
+    /// A mask that also draws as a layer, under what it masks, instead of only masking.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub show_mask: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub grids: Vec<LayoutGrid>,
     /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
@@ -747,7 +750,9 @@ impl Node {
             NodeKind::ComponentSet { .. } => StrokeProps { dashes: vec![10.0, 5.0], ..Default::default() },
             _ => StrokeProps::default(),
         };
-        let blend = if kind.is_container() { BlendMode::PassThrough } else { BlendMode::Normal };
+        // Every layer starts pass-through, shapes and text too, so a paint's own blend mode reaches
+        // the layers under it; Normal makes a layer blend its paints among themselves first.
+        let blend = BlendMode::PassThrough;
         let clip = matches!(kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. });
         let corners = match &kind {
             NodeKind::ComponentSet { .. } => Corners { radii: [5.0; 4], ..Corners::default() },
@@ -777,6 +782,7 @@ impl Node {
             clip,
             is_mask: false,
             mask_type: MaskType::Alpha,
+            show_mask: false,
             grids: Vec::new(),
             guides: Vec::new(),
             exports: Vec::new(),
