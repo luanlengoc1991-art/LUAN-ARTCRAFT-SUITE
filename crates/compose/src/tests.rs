@@ -1565,22 +1565,23 @@ fn set_with_kerning(text: &str, kerning: designcraft_doc::Kerning) -> (f64, Vec<
 }
 
 #[test]
-fn optical_kerning_closes_open_pairs_and_leaves_stems() {
+fn optical_kerning_closes_open_pairs_and_stems_a_little() {
     use designcraft_doc::Kerning;
-    // `AV` and `To` set tighter than unkerned; `nn`, the reference pair, stays as the font set it.
+    // `AV` and `To` set tighter than unkerned, as in InDesign.
     for pair in ["AV", "To", "r."] {
         let (none, _) = set_with_kerning(pair, Kerning::None);
         let (optical, _) = set_with_kerning(pair, Kerning::Optical);
         assert!(optical < none - 0.5, "{pair}: optical {optical:.2} vs none {none:.2}");
     }
+    // Straight stems close up a little (InDesign: about 1/100 em for `nn`), never much.
     let (none, _) = set_with_kerning("nn", Kerning::None);
     let (optical, _) = set_with_kerning("nn", Kerning::Optical);
-    assert!((none - optical).abs() < 48.0 * 0.02, "nn: optical {optical:.2} vs none {none:.2}");
-    // Optical is measured, not the font's pairs: `HH` has no kern pair but its gap is wider
-    // than `nn`'s, so it closes up under Optical and not under Metrics.
+    assert!(optical < none && none - optical < 48.0 * 0.03, "nn: optical {optical:.2} vs none {none:.2}");
+    // Optical is measured, not the font's pairs: `HH` has no kern pair, so Metrics leaves it,
+    // while Optical closes it up a little.
     let (metrics, _) = set_with_kerning("HH", Kerning::Metrics);
     let (optical, _) = set_with_kerning("HH", Kerning::Optical);
-    assert!(optical < metrics - 0.5, "HH: optical {optical:.2} vs metrics {metrics:.2}");
+    assert!(optical < metrics - 0.1, "HH: optical {optical:.2} vs metrics {metrics:.2}");
 }
 
 #[test]
@@ -1592,7 +1593,7 @@ fn optical_kerning_is_bounded_and_skips_spaces() {
     assert_eq!(none.len(), optical.len());
     for ((c, a), (_, b)) in none.iter().zip(&optical) {
         let em = (b - a) / 48.0;
-        assert!((-0.12 - 1e-6..=0.06 + 1e-6).contains(&em), "{c:?}: {em:.3} em");
+        assert!((-0.145 - 1e-6..=0.024 + 1e-6).contains(&em), "{c:?}: {em:.3} em");
         if c.is_whitespace() {
             assert!((a - b).abs() < 1e-9, "space before a word keeps its width");
         }
@@ -7192,6 +7193,45 @@ fn tracking_keeps_joined_arabic_letters_together() {
 }
 
 #[test]
+fn untracked_paragraph_skips_arabic_join_lookups() {
+    use designcraft_doc::Kerning;
+
+    let text = "word ".repeat(30);
+    let (d, sid, _) = doc_with(&text, Rect::new(0.0, 0.0, 600.0, 400.0), ParaAttrs::default());
+    let _ = crate::shape::take_join_lookup_steps();
+    let _ = compose_story(&d, sid, &ComposeOptions::default());
+    assert_eq!(crate::shape::take_join_lookup_steps(), 0);
+
+    // Tracking and manual kerning that cancel to 0 also need no join check.
+    let (mut d_cancel, sid_cancel, _) = doc_with(&text, Rect::new(0.0, 0.0, 600.0, 400.0), ParaAttrs::default());
+    d_cancel.story_mut(sid_cancel).unwrap().format_chars(0..text.len(), |f| {
+        f.over.tracking = Some(100.0);
+        f.over.kerning = Some(Kerning::Manual(-100.0));
+    });
+    let _ = crate::shape::take_join_lookup_steps();
+    let _ = compose_story(&d_cancel, sid_cancel, &ComposeOptions::default());
+    assert_eq!(crate::shape::take_join_lookup_steps(), 0);
+}
+
+#[test]
+fn tracked_paragraph_join_lookups_scale_subquadratically() {
+    let steps_for = |words: usize| -> usize {
+        let text = "word ".repeat(words);
+        let (mut d, sid, _) = doc_with(&text, Rect::new(0.0, 0.0, 600.0, 400.0), ParaAttrs::default());
+        d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| {
+            f.over.tracking = Some(50.0);
+        });
+        let _ = crate::shape::take_join_lookup_steps();
+        let _ = compose_story(&d, sid, &ComposeOptions::default());
+        crate::shape::take_join_lookup_steps()
+    };
+    let steps_n = steps_for(16);
+    let steps_8n = steps_for(128);
+    assert!(steps_n > 0, "tracked paragraph should perform join lookups");
+    assert!(steps_8n < steps_n * 20, "join lookups grew too fast from n to 8n: {steps_n} -> {steps_8n}");
+}
+
+#[test]
 fn arabic_joining_context_crosses_character_style_boundaries() {
     let text = "ببب";
     let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 600.0, 200.0), ParaAttrs::default());
@@ -10565,6 +10605,39 @@ fn anchored_object_wraps_its_own_storys_later_lines() {
     assert!((o.origin.y - top).abs() < 1e-6);
 }
 
+/// An inline object lowered below its baseline (a negative Y offset) wraps the lines after its
+/// anchor, as an object in the other positions does (#3729): with Jump Object they start below
+/// it. They were set over it, as an inline object wrapped none of its own story.
+#[test]
+fn a_lowered_inline_object_wraps_its_own_storys_later_lines() {
+    use designcraft_doc::{AnchorPosition, AnchoredObject};
+    let text = format!("Intro\n{}", [LOREM; 2].join(" "));
+    let compose = |wrap: WrapMode| {
+        let (mut d, sid, _) = doc_with(&text, Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+        let lid = d.default_layer();
+        let shape = designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 120.0));
+        let mut it = designcraft_doc::Item::new(ItemId(d.alloc()), lid, designcraft_doc::Shape::Rectangle, shape);
+        it.wrap.mode = wrap;
+        // At the end of "Intro", hanging 100 pt below that line's baseline.
+        d.story_mut(sid).unwrap().insert_object(5, AnchoredObject::new(it, AnchorPosition::Inline { y_offset: -100.0 }));
+        compose_story(&d, sid, &ComposeOptions::default())
+    };
+    let (plain, wrapped) = (compose(WrapMode::None), compose(WrapMode::JumpObject));
+    assert!(!wrapped.is_overset());
+    let bottom = |cs: &ComposedStory| {
+        let o = &cs.frames[0].objects[0];
+        (o.origin.y, o.origin.y + o.size.1)
+    };
+    let (top, end) = bottom(&wrapped);
+    assert_eq!(bottom(&plain), (top, end), "the object stays where its line puts it");
+    let (pl, wl) = (all_lines(&plain), all_lines(&wrapped));
+    assert!((pl[0].baseline - wl[0].baseline).abs() < 1e-6, "the anchor's line doesn't move");
+    assert!(pl[1].baseline - pl[1].ascent < end, "without a wrap the next line is set over the object");
+    for l in &wl[1..] {
+        assert!(l.baseline - l.ascent >= end - 1e-6, "a line at {} starts above the object's bottom {end}", l.baseline);
+    }
+}
+
 /// Vertical Justification › Justify with a Paragraph Spacing Limit: the space goes between the
 /// paragraphs (up to the limit each), the lines of a paragraph keep their leading; past the limit
 /// the rest spreads over every line. Without a limit it spreads over every line.
@@ -12693,6 +12766,47 @@ fn small_caps_come_from_the_font_or_are_drawn_when_it_has_none() {
     let (_, a_named, _, _, _) = at(&named, 0);
     assert_ne!(a_named, cap_plain, "the a takes the font's small capital, not an uppercased A");
     assert_ne!(a_named, a_plain, "and it is not the plain a either");
+}
+
+/// In right-to-left text a cluster can start with a mark that has no advance: the highlight must
+/// still cover its base, or the selected letters are drawn inverted on the bare page.
+#[test]
+fn the_highlight_covers_every_glyph_of_a_right_to_left_cluster() {
+    use designcraft_fonts::testing::font_mapping;
+    const FAMILY: &str = "DC Test Selected Arabic";
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    ADDED.call_once(|| {
+        let glyphs = [('\u{0628}', 'a'), ('\u{064e}', 'b'), ('\u{0644}', 'c'), (' ', ' '), ('x', 'x'), ('y', 'y')];
+        designcraft_fonts::FontDb::global().add_font(font_mapping(FAMILY, &glyphs).unwrap());
+    });
+    let text = "\u{0628}\u{064e}\u{0644}\u{064e} \u{0628}\u{064e}\u{0644}\u{064e}";
+    let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 600.0, 400.0), ParaAttrs::default());
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some(FAMILY.into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let line = all_lines(&cs)[0];
+    assert!(line.glyphs.iter().any(|g| g.rtl), "exercise right-to-left text");
+    assert!(line.glyphs.iter().any(|g| g.len == 0 && g.byte < text.len() && g.adv > 0.0), "a cluster's later glyph has its own width");
+    let quads = highlight_quads(line, 0, text.len(), false);
+    assert_eq!(quads.len(), 1, "one line of one direction is one band: {quads:?}");
+    for g in line.glyphs.iter().filter(|g| g.byte < text.len() && g.adv > 0.0) {
+        let covered = quads.iter().any(|q| {
+            let (x0, x1) = (q[0].x.min(q[1].x), q[0].x.max(q[1].x));
+            x0 <= g.x + 1e-6 && g.x + g.adv <= x1 + 1e-6
+        });
+        assert!(covered, "glyph at byte {} ({:.2}+{:.2}) outside {quads:?}", g.byte, g.x, g.adv);
+    }
+    // A selection across a change of direction lands in two places, and not on what lies between.
+    let text = "xy \u{0628}\u{0644}\u{0628} yx";
+    let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 600.0, 400.0), ParaAttrs::default());
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| f.over.font_family = Some(FAMILY.into()));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let line = all_lines(&cs)[0];
+    let first_arabic_end = "xy \u{0628}".len();
+    let quads = highlight_quads(line, 1, first_arabic_end, false);
+    assert_eq!(quads.len(), 2, "{quads:?}");
+    let last = line.glyphs.iter().find(|g| g.byte == "xy \u{0628}\u{0644}".len()).unwrap();
+    let middle = last.x + last.adv / 2.0;
+    assert!(quads.iter().all(|q| middle < q[0].x.min(q[1].x) || middle > q[0].x.max(q[1].x)), "an unselected letter stays out");
 }
 
 /// A story numbering list `list` (continuing across stories; Upper Roman, no tab after the
