@@ -230,13 +230,14 @@ jobs:
             }
           }
 
-          if (-not $vendorOnly) {
+          $isFullScan = ([string]::IsNullOrWhiteSpace($inputApps) -or $inputApps -eq 'all')
+          if (-not $vendorOnly -and ($isFullScan -or $blockedReasons.Count -gt 0)) {
             # Recompute full upstream status across all apps for Issue #1 and Launcher reminder JSON
             $ErrorActionPreference = 'Continue'
             $rowsRaw = ./scripts/upstream-status.ps1 -Json
             $ErrorActionPreference = 'Stop'
             $rows = @($rowsRaw | ConvertFrom-Json)
-            $pendingCraft = @($rows | Where-Object { $_.app -ne 'craft-launcher' -and $_.state -ne 'up-to-date' })
+            $pendingCraft = @($rows | Where-Object { $_.app -ne 'craft-launcher' -and $_.state -ne 'up-to-date' -and ($isFullScan -or $blockedReasons.ContainsKey($_.app)) })
 
             $announcements = @()
             if ($pendingCraft.Count -gt 0) {
@@ -285,7 +286,7 @@ jobs:
             gh workflow run ci.yml -f apps="$csv"
           }
 
-          if (-not $vendorOnly) {
+          if (-not $vendorOnly -and ($isFullScan -or $blockedReasons.Count -gt 0)) {
             # Update GitHub Issue #1 (and post a notification comment when blocked apps remain)
             $lines = @('| App | State | Imported | Upstream | Local commits | Note |', '|---|---|---|---|---|---|')
             foreach ($r in $rows) {
@@ -297,18 +298,19 @@ jobs:
             }
             $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
             $summaryLine = if ($mergedApps.Count -gt 0) { "Auto-synced & queued release for: **$($mergedApps -join ', ')**." } else { "No new clean merges this run." }
-            $body = @"
-            Automatic Upstream Sync ($stamp UTC).
-            $summaryLine
-
-            $($lines -join "`n")
-
-            To resolve a conflicted app locally:
-            ``````powershell
-            scripts\upstream-update.ps1 -App <id>
-            ``````
-            See docs/UPSTREAM-SYNC.md and docs/CONFLICTS.md.
-            "@
+            $bodyLines = @(
+              "Automatic Upstream Sync ($stamp UTC).",
+              $summaryLine,
+              '',
+              ($lines -join "`n"),
+              '',
+              'To resolve a conflicted app locally:',
+              '```powershell',
+              'scripts\upstream-update.ps1 -App <id>',
+              '```',
+              'See docs/UPSTREAM-SYNC.md and docs/CONFLICTS.md.'
+            )
+            $body = $bodyLines -join "`n"
             Set-Content -Path (Join-Path $env:RUNNER_TEMP 'upstream-report.md') -Value $body -Encoding UTF8
 
             $title = 'Upstream updates available'
