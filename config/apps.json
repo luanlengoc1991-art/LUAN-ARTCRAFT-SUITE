@@ -12,7 +12,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/photocraft.git",
         "branch": "main",
-        "importedCommit": "bb1eebce58ebcac42ad35cc7394ee339d11a1a2c",
+        "importedCommit": "0bcef5067d808e14fc5c5afa9da48aa08444e7d8",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
