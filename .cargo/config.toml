@@ -457,3 +457,11 @@ replace-with = "vg-craft-libs-316c7d8abdb6"
 
 [source."vg-craft-libs-316c7d8abdb6"]
 directory = "vendor/git/craft-libs-316c7d8abdb6"
+
+[source."git+https://github.com/storytold/egui.git?rev=3dcdb47a36462e62728e635e045e0c121093db53"]
+git = "https://github.com/storytold/egui.git"
+rev = "3dcdb47a36462e62728e635e045e0c121093db53"
+replace-with = "vg-egui-3dcdb47a3646"
+
+[source."vg-egui-3dcdb47a3646"]
+directory = "vendor/git/egui-3dcdb47a3646"
