@@ -367,7 +367,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/wordcraft.git",
         "branch": "main",
-        "importedCommit": "244df003a1b7eda613cf47f4bfdcc3bcf9b7bbae",
+        "importedCommit": "3c6712a1949afff723769a62bffca9947f9c338d",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
