@@ -465,3 +465,27 @@ replace-with = "vg-egui-3dcdb47a3646"
 
 [source."vg-egui-3dcdb47a3646"]
 directory = "vendor/git/egui-3dcdb47a3646"
+
+[source."git+https://github.com/storytold/craft-libs?rev=9f220ce338f50113716b527fbcba756dd30bc4db"]
+git = "https://github.com/storytold/craft-libs"
+rev = "9f220ce338f50113716b527fbcba756dd30bc4db"
+replace-with = "vg-craft-libs-9f220ce338f5"
+
+[source."vg-craft-libs-9f220ce338f5"]
+directory = "vendor/git/craft-libs-9f220ce338f5"
+
+[source."git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff"]
+git = "https://github.com/storytold/egui.git"
+rev = "c4550042e06a4bb43b2c453464b21e247e295dff"
+replace-with = "vg-egui-c4550042e06a"
+
+[source."vg-egui-c4550042e06a"]
+directory = "vendor/git/egui-c4550042e06a"
+
+[source."git+https://github.com/storytold/winprint.rs?rev=96e4a323c54622a05e907c27cb90feb36fb380c7"]
+git = "https://github.com/storytold/winprint.rs"
+rev = "96e4a323c54622a05e907c27cb90feb36fb380c7"
+replace-with = "vg-winprint.rs-96e4a323c546"
+
+[source."vg-winprint.rs-96e4a323c546"]
+directory = "vendor/git/winprint.rs-96e4a323c546"
