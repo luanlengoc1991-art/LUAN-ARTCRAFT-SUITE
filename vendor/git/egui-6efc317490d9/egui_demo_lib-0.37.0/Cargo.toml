@@ -1,0 +1,4 @@
+[package]
+name = "egui_demo_lib"
+version = "0.37.0"
+edition = "2021"
