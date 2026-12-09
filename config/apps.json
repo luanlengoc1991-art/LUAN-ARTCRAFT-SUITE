@@ -12,7 +12,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/photocraft.git",
         "branch": "main",
-        "importedCommit": "6f6ff9463878dc4b49075aa9b335e5a750a04531",
+        "importedCommit": "b12eda034a038ec19083ad7e33aadccc81e06e1b",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
@@ -23,7 +23,7 @@
       ],
       "language": "Rust",
       "rustVersion": "1.95",
-      "version": "0.24.4",
+      "version": "0.24.5",
       "build": {
         "buildByDefault": true,
         "packages": [
