@@ -185,7 +185,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/pdfcraft.git",
         "branch": "main",
-        "importedCommit": "479fb61577d800e8be6c9f96c4818ea842348ed1",
+        "importedCommit": "48e99a2f6ba1c27626429a0589dc7c504a3ab8a4",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
