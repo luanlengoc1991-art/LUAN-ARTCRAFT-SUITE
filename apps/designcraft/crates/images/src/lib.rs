@@ -47,6 +47,8 @@ pub fn file_format(bytes: &[u8]) -> Option<craft_file_formats::Format> {
 /// MIME type of a placed graphic.
 pub fn mime(bytes: &[u8]) -> &'static str {
     match file_format(bytes) {
+        // A PDF-compatible Illustrator file is a PDF: placing it uses the PDF crop choices.
+        Some(craft_file_formats::Format::Illustrator) if bytes.starts_with(b"%PDF") => "application/pdf",
         Some(craft_file_formats::Format::Eps | craft_file_formats::Format::PostScript | craft_file_formats::Format::Illustrator) => {
             "application/postscript"
         }
@@ -321,7 +323,7 @@ pub fn svg_tree(bytes: &[u8]) -> Option<usvg::Tree> {
     craft_svg::tree::parse(&xml, &limits, &options).ok()
 }
 
-pub use resolution::raster_resolution;
+pub use resolution::{orientation, raster_resolution};
 
 /// Natural size of a placed graphic in points: rasters at their embedded resolution when sane
 /// (one pixel per point, 72 ppi, without usable metadata), PSDs likewise, SVGs from their
