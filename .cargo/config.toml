@@ -497,3 +497,19 @@ replace-with = "vg-craft-libs-bf148459cffb"
 
 [source."vg-craft-libs-bf148459cffb"]
 directory = "vendor/git/craft-libs-bf148459cffb"
+
+[source."git+https://github.com/storytold/cpal?rev=46a1628163deed5c3304e042897cf061df6e6ab1"]
+git = "https://github.com/storytold/cpal"
+rev = "46a1628163deed5c3304e042897cf061df6e6ab1"
+replace-with = "vg-cpal-46a1628163de"
+
+[source."vg-cpal-46a1628163de"]
+directory = "vendor/git/cpal-46a1628163de"
+
+[source."git+https://github.com/storytold/craft-libs?rev=e7919cc3a4971303ff58f13340b3f0d1ff86d523"]
+git = "https://github.com/storytold/craft-libs"
+rev = "e7919cc3a4971303ff58f13340b3f0d1ff86d523"
+replace-with = "vg-craft-libs-e7919cc3a497"
+
+[source."vg-craft-libs-e7919cc3a497"]
+directory = "vendor/git/craft-libs-e7919cc3a497"
