@@ -246,6 +246,8 @@ mod layers_wide_names_tests;
 #[cfg(test)]
 mod layout_grid_nested_tests;
 #[cfg(test)]
+mod layout_grid_opaque_tests;
+#[cfg(test)]
 mod layout_scroll_click_tests;
 #[cfg(test)]
 mod layout_settings_tests;
@@ -385,6 +387,8 @@ mod proto_responsive_tests;
 mod proto_variant_connect_tests;
 #[cfg(test)]
 mod region_fill_rows_tests;
+#[cfg(test)]
+mod region_video_fill_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]
