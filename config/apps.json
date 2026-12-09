@@ -493,7 +493,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/cadcraft.git",
         "branch": "main",
-        "importedCommit": "4eade05f6618c43f663a00420cdf6dc7255dcc87",
+        "importedCommit": "0b6038459a7fa79de5ce661bf2a6ca02dd21beb3",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
