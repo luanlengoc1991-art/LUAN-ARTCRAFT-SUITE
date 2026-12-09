@@ -529,7 +529,21 @@ whatever FigCraft's settings say, as above.
   undo step; it returns `{calculated: [{id, text}], skipped: [{id, reason}]}` and is refused when
   none of the text is an expression.
   `text.missingFonts` lists the families the document names that aren't installed
-  (`{families: [{family, layers, source}]}`); their text draws in a fallback font.
+  (`{families: [{family, layers, source, shownIn}]}`); their text draws in a fallback font, the
+  families `shownIn` names in the styles the text is set in (a close stand-in such as Inter for
+  SF Pro, else the default face's; usually one).
+  `font.replace {"from": {"family": "Helvetica Neue"}, "to": {"family": "Inter"}}` sets every text
+  layer (instance layers included), styled range and text style in `from` in the installed family
+  `to`, in one undo step (`edit.undo` takes it all back); auto-sizing text then fits the new font.
+  `from` and `to` also take a family name on its own. Each keeps its style name when `to` has it,
+  else takes the style of `to` with the same slant and nearest weight; `to.style` sets one for all,
+  and `from.style` replaces only that style. Font family variables holding `from` hold `to` instead
+  (an inherited mode changes in the variable it inherits from), so bound layers follow and keep
+  their bindings; a style or weight variable keeps setting the style, and those whose style `to`
+  lacks are listed under `styleFromVariable`. Read-only library copies (library components' layers,
+  library styles and variables) keep `from` and are listed under `kept` with the reason. It is
+  refused when `to` isn't installed or lacks `to.style`, or when nothing that can change uses `from`
+  (`{family, layers, styles, variables, kept?, styleFromVariable?}`).
   `text.usedFonts` lists each family and style the text is set in (a layer or text style
   bound to font family, style or weight variables in each of their modes), with what the file recorded
   about it, as the file was when it was opened (`recorded: {postscript, version, source}`), the face here (`here`,
@@ -1298,7 +1312,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept
   with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
-  view?: [cx, cy, zoom]], front?, rect?, maximized?, fullscreen?}]}`, those tabs open in that order
+  view?: [cx, cy, zoom]], front?, rect?, scale?, maximized?, fullscreen?}]}` (`rect` in the
+  points of the window's screen, `scale` that screen's pixels a point), those tabs open in that order
   with their page and view. Returns `{windows, opened, joining (your online files on their way from
   their servers), missing (names of files that are gone)}`; a file open already is used as it is.
   Headless there are no windows and no preferences file, so pass `session`: every window's tabs open
@@ -1450,10 +1465,13 @@ names; modes chosen on layers inside the screen still win); `{type: "conditional
 `play`, `pause`, `muteUnmute`, `mute`, `unmute`, `skipForward`, `skipBackward` or `skipTo`; `secs`,
 0–86400, is how far a skip goes or where `skipTo` goes), and the triggers `{type: "afterVideoEnds"}`
 and `{type: "videoTime", secs}` fire on a layer with a video fill as its video comes round (each
-time round when it loops). `proto.videoPlayback {ids?, autoplay?, loop?, mute?}` sets a video
+time round when it loops). `proto.videoPlayback {ids?, index?, autoplay?, loop?, mute?}` sets a video
 fill's playback (all on by default) and answers `{autoplay, loop, mute, sound: false, note}`:
-FigCraft plays videos without sound, so mute is state only. The presenter's `ui.inspect` lists the
-videos on screen under `videos` (`time`, `playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
+FigCraft plays videos without sound, so mute is state only. Without `index` it sets every video
+fill of the layers and reads the first; `index`, the fill's place among the layer's fills as the
+`fill.*` commands count it, sets or reads only that fill and is refused when it isn't a video fill.
+The presenter's `ui.inspect` lists the video fills on screen under `videos` (`id`, `fill`, `time`,
+`playing`, `muted`). Expressions are `{value: {type: number|string|boolean|color|alias, value}}` (`alias` reads
 a variable) or `{op: {op, args}}` with `add` (text joins when a string is involved), `subtract`,
 `multiply`, `divide`, `equals`, `notEqual`, `less`, `lessOrEqual`, `greater`, `greaterOrEqual`,
 `and`, `or`, `not` and `negate`; `{inMode: {variable, mode}}` reads a variable's value in one mode
@@ -2377,7 +2395,7 @@ the last plugin command again.
 A plugin that shows a panel (API 2) can be used headless too: `plugin.ui {id?}` returns plugin
 `id`'s open panel, or without `id` the one opened last (`{plugin, command, title, controls,
 values}`, or null; several plugins can have panels open at once), `plugin.event {id, control, value?}`
-presses a button or sets a field as a click would (the plugin is called back; one undo step;
+presses a button (with API 10, a named image too) or sets a field as a click would (the plugin is called back; one undo step;
 returns like `plugin.run`, with the updated `panel`), and `plugin.close {id}` ends the session.
 Plugin settings are kept per plugin with the preferences (in a headless session, for the session).
 
