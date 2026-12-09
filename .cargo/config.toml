@@ -521,3 +521,11 @@ replace-with = "vg-craft-libs-4d175476c6d1"
 
 [source."vg-craft-libs-4d175476c6d1"]
 directory = "vendor/git/craft-libs-4d175476c6d1"
+
+[source."git+https://github.com/storytold/cpal?rev=ec472292dccc9969d9dfe407adc605b5e61f1e04"]
+git = "https://github.com/storytold/cpal"
+rev = "ec472292dccc9969d9dfe407adc605b5e61f1e04"
+replace-with = "vg-cpal-ec472292dccc"
+
+[source."vg-cpal-ec472292dccc"]
+directory = "vendor/git/cpal-ec472292dccc"
