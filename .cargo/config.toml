@@ -489,3 +489,11 @@ replace-with = "vg-winprint.rs-96e4a323c546"
 
 [source."vg-winprint.rs-96e4a323c546"]
 directory = "vendor/git/winprint.rs-96e4a323c546"
+
+[source."git+https://github.com/storytold/craft-libs?rev=bf148459cffbad3554fd174ab1f4e1dc55c9604c"]
+git = "https://github.com/storytold/craft-libs"
+rev = "bf148459cffbad3554fd174ab1f4e1dc55c9604c"
+replace-with = "vg-craft-libs-bf148459cffb"
+
+[source."vg-craft-libs-bf148459cffb"]
+directory = "vendor/git/craft-libs-bf148459cffb"
