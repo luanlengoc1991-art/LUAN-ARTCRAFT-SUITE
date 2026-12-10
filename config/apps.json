@@ -325,7 +325,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/figcraft.git",
         "branch": "main",
-        "importedCommit": "585cc46886161219db1b2bbcc9efec39e7522596",
+        "importedCommit": "b20985ef637fb611b891ad90c3876d1f490e0278",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
