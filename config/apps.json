@@ -276,7 +276,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/designcraft.git",
         "branch": "main",
-        "importedCommit": "71c4ff1e59a801afb0912e1e98fb97899d6406a1",
+        "importedCommit": "94fab21f27d7b315bc2a7c545001096a569f3da8",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
