@@ -409,7 +409,7 @@
       "upstream": {
         "repo": "https://github.com/storytold/soundcraft.git",
         "branch": "main",
-        "importedCommit": "22ee9fefcd5777f0a13638f77fa1f8bc73cb156a",
+        "importedCommit": "041084eb3714b564eb60742456b6c958b3d80b77",
         "importMethod": "git subtree --squash"
       },
       "license": "MIT OR Apache-2.0",
