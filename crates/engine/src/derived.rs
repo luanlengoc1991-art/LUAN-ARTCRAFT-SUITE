@@ -70,7 +70,10 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         figcraft_layout::coherent_sizing(doc, id);
     }
     touched.extend(doc.take_dirty());
-    // 1. Text auto-size (a sticky's note first takes the size its length calls for).
+    // 1. Text auto-size (a document's layers first follow its source, and a sticky's note takes the
+    // size its length calls for).
+    crate::markdown_doc::settle(doc, before, &touched);
+    touched.extend(doc.take_dirty());
     board::settle_text(doc, before, &touched);
     touched.extend(doc.take_dirty());
     for id in live(doc, &touched) {
@@ -128,6 +131,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             let _ = doc.fit_to_children(id);
         }
     }
+    touched.extend(doc.take_dirty());
+    // Layers stop coming and going here: documents' links to them show whether they still lead.
+    crate::markdown_doc::refresh_links(doc, before, &touched, revalued);
     touched.extend(doc.take_dirty());
     // 4. Auto layout for frames where something that sizes or places layers changed.
     let mut frames: BTreeSet<NodeId> = BTreeSet::new();

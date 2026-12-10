@@ -2904,6 +2904,7 @@ version = "0.20.0"
 dependencies = [
  "arboard",
  "chrono",
+ "craft-atomic",
  "craft-automation",
  "craft-control",
  "craft-menu",
@@ -2946,14 +2947,18 @@ version = "0.20.0"
 dependencies = [
  "base64 0.22.1",
  "figcraft-color",
+ "figcraft-doc",
  "figcraft-engine",
  "figcraft-mcp",
  "getrandom 0.4.3",
  "log",
  "proptest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "ureq",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -3075,6 +3080,7 @@ dependencies = [
  "image",
  "log",
  "regex",
+ "roxmltree 0.21.2",
  "same-file",
  "serde",
  "serde_json",

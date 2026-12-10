@@ -57,6 +57,8 @@ mod agents_preferences_tests;
 #[cfg(test)]
 mod align_grid_double_click_tests;
 #[cfg(test)]
+mod alt_digit_claims_tests;
+#[cfg(test)]
 mod board_connect_tests;
 #[cfg(test)]
 mod board_fit_tests;
@@ -80,6 +82,8 @@ mod cjk_ui_size_tests;
 mod code_connect_panel_tests;
 #[cfg(test)]
 mod control_async_tests;
+#[cfg(test)]
+mod embed_tests;
 #[cfg(test)]
 mod emoji_font_tests;
 #[cfg(test)]
@@ -212,6 +216,8 @@ mod header_icon_size_tests;
 #[cfg(test)]
 mod hex_field_target_tests;
 #[cfg(test)]
+mod home_projects_tests;
+#[cfg(test)]
 mod home_recents_tests;
 #[cfg(test)]
 mod home_tests;
@@ -279,6 +285,8 @@ mod live_text_tests;
 mod local_fonts_tests;
 #[cfg(test)]
 mod make_slot_naming_tests;
+#[cfg(test)]
+mod markdown_panel_tests;
 #[cfg(test)]
 mod measure_nudge_tests;
 #[cfg(test)]
@@ -527,6 +535,7 @@ pub use canvas::stamp_wheel;
 pub use canvas::variant_add;
 pub use canvas::widget_bar;
 pub use dialogs::branch_ui;
+pub use dialogs::check_designs;
 pub use dialogs::credits;
 pub use dialogs::import_report;
 pub use dialogs::missing_fonts;
@@ -535,6 +544,7 @@ pub use dialogs::sampled_color;
 pub use dialogs::updates_ui;
 pub use dialogs::variables_panel;
 pub use dialogs::version_compare;
+pub use home::home_projects;
 pub use home::home_recents;
 pub use home::online;
 pub use panels::assets_panel;
@@ -548,6 +558,7 @@ pub use panels::icons_panel;
 pub use panels::layers;
 pub use panels::layout_panel;
 pub use panels::list_drag;
+pub use panels::markdown_panel;
 pub use panels::mind_outline;
 pub use panels::proto_editor;
 pub use panels::proto_media;
@@ -580,6 +591,7 @@ use figcraft_engine::Session;
 use serde_json::{Value, json};
 
 pub use control::{ControlReply, ControlRequest, RequestGate, RequestState};
+pub use home_projects::{ProjectsNotSaved, ProjectsNotice};
 
 mod app;
 mod clock;
@@ -778,6 +790,9 @@ pub struct UiState {
     pub tool_flyout: Option<&'static str>,
     /// On a board: the Design panel is shown (boards hide it until asked for).
     pub board_panel: bool,
+    /// The selected document's Markdown field takes the keyboard when it next shows (a document
+    /// just placed or double-clicked).
+    pub focus_markdown: bool,
     /// The toolbar's Draw mode (the mode switcher's first): the drawing tools each get a button.
     pub draw_mode: bool,
     pub last_error: Option<String>,
@@ -793,6 +808,8 @@ pub struct UiState {
     pub missing_fonts: Option<missing_fonts::Shown>,
     /// The eyedropper's Cmd/Ctrl+Shift pick, to make a colour style or variable of.
     pub sampled_color: Option<sampled_color::SampledColor>,
+    /// The Check designs window: hard-coded values that a variable or style holds.
+    pub check_designs: Option<check_designs::Shown>,
     pub screenshot_requests: Vec<(u64, String)>,
     pub frame_ms: f64,
     pub render_ms: f64,
@@ -1002,6 +1019,7 @@ impl Default for UiState {
             follow_system: false,
             tool_flyout: None,
             board_panel: false,
+            focus_markdown: false,
             draw_mode: false,
             last_error: None,
             pending_opens: Vec::new(),
@@ -1011,6 +1029,7 @@ impl Default for UiState {
             font_checks: Vec::new(),
             missing_fonts: None,
             sampled_color: None,
+            check_designs: None,
             screenshot_requests: Vec::new(),
             frame_ms: 0.0,
             render_ms: 0.0,
