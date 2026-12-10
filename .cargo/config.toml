@@ -585,3 +585,11 @@ replace-with = "vg-craft-libs-a841cab0cc5d"
 
 [source."vg-craft-libs-a841cab0cc5d"]
 directory = "vendor/git/craft-libs-a841cab0cc5d"
+
+[source."git+https://github.com/storytold/craft-libs?rev=c2c3e688497d62992bf993c1b527426cc57579c9"]
+git = "https://github.com/storytold/craft-libs"
+rev = "c2c3e688497d62992bf993c1b527426cc57579c9"
+replace-with = "vg-craft-libs-c2c3e688497d"
+
+[source."vg-craft-libs-c2c3e688497d"]
+directory = "vendor/git/craft-libs-c2c3e688497d"
