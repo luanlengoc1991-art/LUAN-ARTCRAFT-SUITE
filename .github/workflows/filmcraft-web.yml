@@ -43,6 +43,10 @@ jobs:
           if ! wasm-bindgen --version 2>/dev/null | grep -q 0.2.129; then
             cargo install wasm-bindgen-cli --version 0.2.129 --locked
           fi
+      - name: binaryen (wasm-opt, ~30% smaller wasm)
+        run: |
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_134.a/bin" >> "$GITHUB_PATH"
       - name: Build
         working-directory: apps/filmcraft
         run: cargo xtask web
@@ -59,7 +63,9 @@ jobs:
           printf '{"version":"%s","commit":"%s"}\n' "$v" "$GITHUB_SHA" > "$dist/build.json"
           mkdir -p out
           (cd "$dist" && zip -qr -9 "$GITHUB_WORKSPACE/out/filmcraft-web.zip" .)
-          (cd out && sha256sum filmcraft-web.zip > SHA256SUMS.txt)
+          # filmcraft-web.zip follows main; filmcraft-web-<commit>.zip never changes, so LNL Vira Studio can pin its sha256.
+          cp out/filmcraft-web.zip "out/filmcraft-web-${GITHUB_SHA::12}.zip"
+          (cd out && sha256sum *.zip > SHA256SUMS.txt)
           ls -la out "$dist"
       - name: Publish release
         env:

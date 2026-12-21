@@ -344,6 +344,9 @@ fn screenshot_params(app: &FilmcraftApp, ctx: &egui::Context, p: &Value) -> Resu
     let mut rest = p.as_object().cloned().unwrap_or_default();
     rest.remove("panel");
     rest.remove("id");
+    // The web page API (craft-web-api) sends `data: true` to ask for the PNG inline, which a capture without
+    // `path` already does: without this, `window.filmcraft.screenshot()` failed with "unknown field `data`".
+    rest.remove("data");
     let mut params = ScreenshotParams::from_params(&Value::Object(rest))?;
     let mut viewport = ViewportId::ROOT;
     if let Some(key) = named {
