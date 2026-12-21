@@ -1,0 +1,77 @@
+# FilmCraft for the browser (apps/filmcraft/apps/filmcraft-web): the same engine and UI compiled
+# to wasm32. Push to main that changes FilmCraft (or this file) -> `cargo xtask web` on Linux, zip
+# target/web/dist and publish it to this repo's Releases as filmcraft-web-v<FilmCraft version>,
+# with the fixed-name asset filmcraft-web.zip. LNL Vira Studio downloads that zip when it is
+# packaged and runs FilmCraft inside its "Chỉnh sửa video" screen.
+# The tag prefix "filmcraft-web-v" never matches the launcher's "filmcraft-v", and the release is
+# published with --latest=false, so the launcher and releases/latest are unaffected.
+name: FilmCraft Web
+
+on:
+  push:
+    branches: [main]
+    paths: ['apps/filmcraft/**', '.github/workflows/filmcraft-web.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: filmcraft-web
+  cancel-in-progress: false
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/filmcraft
+          cache-bin: true
+      - name: wasm-bindgen CLI
+        run: |
+          if ! wasm-bindgen --version 2>/dev/null | grep -q 0.2.129; then
+            cargo install wasm-bindgen-cli --version 0.2.129 --locked
+          fi
+      - name: Build
+        working-directory: apps/filmcraft
+        run: cargo xtask web
+      - name: Package
+        id: pkg
+        run: |
+          set -euo pipefail
+          v=$(gh release list -R "$GITHUB_REPOSITORY" -L 200 --json tagName -q '.[].tagName' \
+            | sed -n 's/^filmcraft-v//p' | sort -V | tail -1)
+          [ -n "$v" ] || v=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/filmcraft/Cargo.toml | head -1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          dist=apps/filmcraft/target/web/dist
+          test -f "$dist/filmcraft_web_bg.wasm"
+          printf '{"version":"%s","commit":"%s"}\n' "$v" "$GITHUB_SHA" > "$dist/build.json"
+          mkdir -p out
+          (cd "$dist" && zip -qr -9 "$GITHUB_WORKSPACE/out/filmcraft-web.zip" .)
+          (cd out && sha256sum filmcraft-web.zip > SHA256SUMS.txt)
+          ls -la out "$dist"
+      - name: Publish release
+        env:
+          V: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="filmcraft-web-v$V"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            day=$(TZ=Asia/Ho_Chi_Minh date +%d/%m/%Y)
+            gh release create "$tag" out/* -R "$GITHUB_REPOSITORY" --title "FilmCraft Web $V ($day)" \
+              --notes "FilmCraft $V for the browser (wasm32, WebGPU/WebGL2). Unzip filmcraft-web.zip and serve it over https or a privileged app scheme. Built from $GITHUB_SHA." \
+              --latest=false --target "$GITHUB_SHA"
+          fi
