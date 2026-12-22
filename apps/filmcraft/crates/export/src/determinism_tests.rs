@@ -435,3 +435,132 @@ fn max_threads_is_a_setting_of_the_json_interface() {
     assert_eq!(ExportSettings::default().max_threads, 0, "all cores unless asked");
     assert_eq!(serde_json::to_value(&s).unwrap()["maxThreads"], serde_json::json!(2));
 }
+
+// ---------------------------------------------------------------------------------------------
+// encoders whose output arrives between the steps (job.rs, "Encoders that answer later")
+// ---------------------------------------------------------------------------------------------
+
+/// The software encoder behind a slow door: a packet arrives each time the export asks whether it
+/// may go on, and the stream is described once the first one has arrived.
+struct Late {
+    inner: Box<dyn VideoEncoder>,
+    /// Encoded, not arrived yet.
+    coming: std::collections::VecDeque<EncodedPacket>,
+    arrived: Vec<EncodedPacket>,
+    described: bool,
+    flushed: bool,
+    /// The last answer to "may I send pictures?".
+    open: bool,
+    /// Pictures it accepts before it stops working.
+    fails_after: usize,
+    pictures: usize,
+}
+
+impl Late {
+    /// Packets it lets pile up before it asks the export to wait.
+    const QUEUE: usize = 14;
+
+    fn new(settings: &ExportSettings, fails_after: usize) -> Box<Late> {
+        let (w, h) = settings.frame_size.unwrap();
+        let inner = crate::encoders::h264_factory(settings.format, w, h, FrameRate::new(24, 1), settings).unwrap().unwrap();
+        Box::new(Late { inner, coming: Default::default(), arrived: Vec::new(), described: false, flushed: false, open: false, fails_after, pictures: 0 })
+    }
+}
+
+impl VideoEncoder for Late {
+    fn sample_entry(&self) -> SampleEntry {
+        assert!(self.described, "the file was opened before the stream was described");
+        self.inner.sample_entry()
+    }
+    fn timescale(&self) -> u32 {
+        self.inner.timescale()
+    }
+    fn encode(&mut self, frame: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
+        assert!(self.open, "a picture was sent to an encoder that is behind");
+        self.pictures += 1;
+        self.coming.extend(self.inner.encode(frame)?);
+        Ok(std::mem::take(&mut self.arrived))
+    }
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
+        assert!(self.flushed && self.coming.is_empty(), "flushed before the last packets arrived");
+        Ok(std::mem::take(&mut self.arrived))
+    }
+    fn media_start(&self) -> Option<i64> {
+        self.inner.media_start()
+    }
+    fn hardware(&self) -> Option<&'static str> {
+        Some("Late")
+    }
+    fn ready(&mut self, work: EncoderWork) -> Result<bool> {
+        if self.pictures >= self.fails_after {
+            return Err(ExportError::Encode("the device was lost".into()));
+        }
+        if work == EncoderWork::SampleEntry {
+            return Ok(self.described);
+        }
+        if work == EncoderWork::Flush && !self.flushed {
+            self.flushed = true;
+            self.coming.extend(self.inner.flush()?);
+        }
+        let ready = self.coming.is_empty() || (work == EncoderWork::Picture && self.coming.len() < Self::QUEUE);
+        self.open = ready && work == EncoderWork::Picture;
+        // a packet arrives only while the export waits
+        if !ready && let Some(p) = self.coming.pop_front() {
+            self.described = true;
+            self.arrived.push(p);
+        }
+        Ok(ready)
+    }
+}
+
+/// Every sample of every track, in track order.
+fn samples(bytes: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    let file = filmcraft_isobmff::open(bytes).unwrap();
+    (0..file.tracks.len()).map(|t| (0..file.tracks[t].samples.len()).map(|i| file.read_sample(bytes, t, i).unwrap()).collect()).collect()
+}
+
+/// Export with [`Late`]; returns the file, the report and the steps that had to wait.
+fn export_late(batch: i64, fails_after: usize, settings: &ExportSettings) -> (Vec<u8>, Report, usize) {
+    let (p, seq, m) = project();
+    let prog = Progress::default();
+    let mut ex = Exporter::new(p, seq, settings, &prog).unwrap();
+    ex.set_batch(batch);
+    ex.set_encoder(Late::new(settings, fails_after));
+    let mut waits = 0;
+    for _ in 0..1000 {
+        match ex.step(&m, &prog).unwrap() {
+            Step::Done(report) => {
+                assert_eq!(prog.done.load(Ordering::Relaxed), 24);
+                return (std::fs::read(&settings.path).unwrap(), report, waits);
+            }
+            Step::Pending => waits += 1,
+            Step::Progress => {}
+        }
+    }
+    panic!("the export did not finish");
+}
+
+#[test]
+fn an_encoder_that_answers_late_loses_no_picture_and_no_sound() {
+    let settings = |name: &str| ExportSettings { format: Format::H264, path: tmp(name), frame_size: Some((64, 64)), ..Default::default() };
+    let reference = samples(&export_stepped(1, &settings("late-ref.mp4")));
+    assert!(reference.len() == 2 && reference.iter().all(|t| !t.is_empty()), "the project has a picture and a sound track");
+    for batch in [1, 5, 24] {
+        let (bytes, report, waits) = export_late(batch, usize::MAX, &settings(&format!("late-{batch}.mp4")));
+        assert!(waits > 0, "{batch} per step: it never waited");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(samples(&bytes) == reference, "{batch} per step: the late packets or the held audio changed the file");
+    }
+}
+
+#[test]
+fn a_hardware_encoder_that_stops_working_leaves_a_software_file() {
+    let settings = |name: &str| ExportSettings { format: Format::H264, path: tmp(name), frame_size: Some((64, 64)), ..Default::default() };
+    let reference = export_stepped(1, &settings("lost-ref.mp4"));
+    // before the file is open, in the middle, and after the last picture
+    for fails_after in [1, 17, 24] {
+        let (bytes, report, _) = export_late(1, fails_after, &settings(&format!("lost-{fails_after}.mp4")));
+        assert!(bytes == reference, "lost after {fails_after}: not the software encoder's file");
+        assert!(report.warnings.iter().any(|w| w.contains("Late") && w.contains("the device was lost")), "{:?}", report.warnings);
+    }
+}

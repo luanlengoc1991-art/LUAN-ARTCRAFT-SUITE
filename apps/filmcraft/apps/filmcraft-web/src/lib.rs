@@ -10,7 +10,7 @@
 //! | file dialogs (rfd) | `<input type=file>` / File System Access pickers, drag-and-drop (`import`) |
 //! | auto-save + recovery journal (data dir) | OPFS snapshot + media copies (`recovery`, `opfs`) |
 //! | cpal audio output | WebAudio `AudioWorklet`, played-frame clock (`audio`) |
-//! | VideoToolbox… | WebCodecs `VideoDecoder` (`webcodecs`) |
+//! | VideoToolbox… | WebCodecs `VideoDecoder` and `VideoEncoder` (`webcodecs`) |
 //! | frame worker threads | cooperative frame queue pumped between UI frames (`FrameServer::pump`) |
 //! | TCP control channel / MCP | `window.filmcraft` JavaScript API (`api`) |
 //!

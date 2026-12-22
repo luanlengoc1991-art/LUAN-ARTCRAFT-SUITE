@@ -30,6 +30,17 @@ pub struct EncoderFrame<'a> {
 /// [`VideoEncoder::prepare_ahead`].
 pub type PrepareAhead = std::sync::Arc<dyn Fn(&EncoderFrame) + Send + Sync>;
 
+/// What an export is about to ask of an encoder, see [`VideoEncoder::ready`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderWork {
+    /// [`VideoEncoder::encode`] another picture.
+    Picture,
+    /// Read [`VideoEncoder::sample_entry`] to open the file.
+    SampleEntry,
+    /// [`VideoEncoder::flush`]: no more pictures follow.
+    Flush,
+}
+
 pub trait VideoEncoder: Send {
     /// MP4/MOV sample entry (codec config) — may only be complete after the first frame.
     fn sample_entry(&self) -> SampleEntry;
@@ -55,6 +66,17 @@ pub trait VideoEncoder: Send {
     /// software encoders: what the export's [`crate::Report::encoder`] names.
     fn hardware(&self) -> Option<&'static str> {
         None
+    }
+    /// Whether the encoder can do `work` now. An encoder whose output arrives between the export's
+    /// steps (the browser's, which calls back) says `false` while it is behind, and the step
+    /// ends as [`crate::job::Step::Pending`] with nothing lost; every other encoder is always ready.
+    /// Asked once per step: after a `true` for [`EncoderWork::Picture`] the whole batch is encoded.
+    ///
+    /// An error means the encoder stopped working. A hardware encoder reports a failure only here,
+    /// never from `encode` or `flush`, and keeps reporting it: the export then starts over with the
+    /// software encoder.
+    fn ready(&mut self, _work: EncoderWork) -> Result<bool> {
+        Ok(true)
     }
 }
 

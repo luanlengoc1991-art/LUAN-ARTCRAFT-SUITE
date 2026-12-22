@@ -255,7 +255,7 @@ progress and stop it:
   also prints the warning on stderr and suggests `--range entire`; the warning does not change
   the exit status. Frame counts here use the sequence rate, even when the export rate differs.
 - A finished export's `result` (`file.exportMedia` with `wait: true`, its job in `jobs.list`, each
-  finished item of `export.queue.list` and `export.queue.add`) names the video encoder that ran in `encoder`: `"NVENC"` or `"VideoToolbox"`, or `"software"` for
+  finished item of `export.queue.list` and `export.queue.add`) names the video encoder that ran in `encoder`: `"NVENC"`, `"VideoToolbox"` or, in the browser, `"WebCodecs"`; or `"software"` for
   FilmCraft's own (absent for audio, image sequences and GIF). `hardwareEncoding: "auto"` asks for
   a hardware encoder but does not promise one: when it declines the export (two-pass VBR, HDR, MXF,
   no driver…) the software encoder runs, and `result.warnings` says so with the reason when there is

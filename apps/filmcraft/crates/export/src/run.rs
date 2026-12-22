@@ -121,7 +121,12 @@ pub fn export(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, so
 fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, sources: &dyn SourceProvider, progress: &Progress) -> Result<Report> {
     settings.validate()?;
     if stepped(settings.format) {
-        let mut ex = Exporter::new(project.clone(), seq, settings, progress)?;
+        // On the web this call holds the thread the browser's encoder would answer on.
+        let mut settings = settings.clone();
+        if cfg!(target_arch = "wasm32") {
+            settings.hardware_encoding = crate::HardwareEncoding::Off;
+        }
+        let mut ex = Exporter::new(project.clone(), seq, &settings, progress)?;
         loop {
             match ex.step(sources, progress)? {
                 Step::Progress => {}

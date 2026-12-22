@@ -30,8 +30,8 @@ unaffected; `cargo xtask wasm` (part of `cargo xtask ci`) checks it, with `filmc
 
 URL flags: `?empty` (no demo project), `?norecover` (don't reopen the auto-saved project),
 `?fresh` (also don't restore media kept in OPFS), `?cpu` (CPU compositor), `?webgl` (WebGL2 only;
-the page reloads with it when WebGPU is present but fails to start), `?nowebcodecs` (decode with
-FilmCraft's own decoders only), `?host=parent` (host mode: a same-origin page embedding the app
+the page reloads with it when WebGPU is present but fails to start), `?nowebcodecs` (decode and
+encode with FilmCraft's own codecs only), `?host=parent` (host mode: a same-origin page embedding the app
 hands it files and takes its saves back instead of downloads; `data-host="page"` on the canvas
 is the no-iframe form — [hosting](../packaging/web/README.md)).
 
@@ -51,7 +51,7 @@ panic on `wasm32-unknown-unknown` (use `filmcraft_engine::temp_dir`, `web_time`,
 | file dialogs | `BrowserFiles` opens the browser picker; files can also be dropped on the canvas |
 | crash-recovery journal | OPFS: the framework autosave timer writes `recovery/snapshot.fcproj` every 5 s while there are unsaved changes, plus copies of imported media in `media/`; the next visit reopens the snapshot |
 | cpal output | WebAudio `AudioWorklet` |
-| VideoToolbox & co. | WebCodecs `VideoDecoder` |
+| VideoToolbox & co. | WebCodecs `VideoDecoder` and `VideoEncoder` |
 | TCP control channel / MCP | `window.filmcraft` (below) |
 
 ### Threads
@@ -90,6 +90,16 @@ to the decoder and returns "pending"; the decoder's output callback converts the
 RGBA (drawn on an `OffscreenCanvas`) into a per-source frame cache, and the retried request finds
 it. Codec support is probed at start-up with `VideoDecoder.isConfigSupported`; any decoder error
 switches that source to our decoder.
+
+### Encoding
+
+H.264 export with `hardwareEncoding: "auto"` uses the browser's hardware `VideoEncoder` when it has
+one (`webcodecs::encode`); it is off by default, as on the desktop, because the stream depends on the
+machine. What it does not take (two-pass VBR, constant quality, HDR, MXF, all-intra, interlaced, odd
+sizes, High 10) goes to the software encoder, and the report says why. Packets arrive between UI
+frames, so the export pauses (`Step::Pending`) while the browser is behind. If the browser's encoder
+fails, the export starts over in software and the report carries a warning. An export that blocks the
+page (`wait: true`) always encodes in software: the browser could not answer it.
 
 ### Audio
 

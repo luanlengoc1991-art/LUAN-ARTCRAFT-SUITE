@@ -59,6 +59,16 @@
 //!   their sum may exceed the export's wall time; `Wait` is the time the encoding side then spent
 //!   waiting for the render (large: render-bound; near zero: encode-bound).
 
+//!
+//! # Encoders that answer later
+//!
+//! A browser's encoder calls back between the steps, so its packets and its stream description
+//! arrive late and its queue has to be bounded. Every step first asks [`VideoEncoder::ready`], before
+//! anything is rendered or any audio is mixed, and ends as [`Step::Pending`] while the encoder is
+//! behind. A group that ends before the stream is described keeps its audio in `held_audio` until
+//! the file can be opened. When a hardware encoder stops working the export starts over with the
+//! software one and says so in the report.
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,7 +84,7 @@ use crate::mxf_out::{MxfMux, MxfSetup};
 use crate::pipeline::Pipeline;
 use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding};
 use crate::{
-    AudioEncoder, ColorSignal, EncodedPacket, EncoderFactory, EncoderFrame, ExportError, ExportSettings, Format, H264Pass, Out, PrepareAhead, Progress, Report,
+    AudioEncoder, ColorSignal, EncodedPacket, EncoderFactory, EncoderFrame, EncoderWork, ExportError, ExportSettings, Format, H264Pass, Out, PrepareAhead, Progress, Report,
     Result, Stage, VideoEncoder, audio_factories, export_range, frame_span, note_stage, take_hw_encode_decline, timed, video_factories,
 };
 
@@ -146,7 +156,8 @@ enum Encoded {
 pub enum Step {
     /// A batch was encoded; call again.
     Progress,
-    /// Media bytes are still loading: nothing was encoded, call again later.
+    /// Media bytes are still loading, or the encoder is behind ([`VideoEncoder::ready`]): nothing
+    /// was encoded, call again later.
     Pending,
     /// The file is complete.
     Done(Report),
@@ -181,6 +192,9 @@ pub struct Exporter {
     warnings: Vec<String>,
     /// Encoded video packets not written yet (the current [`INTERLEAVE`] group).
     queued: Vec<EncodedPacket>,
+    /// Audio of the groups that ended before the encoder could describe its stream (the file is
+    /// not open yet), oldest first.
+    held_audio: Vec<Option<Vec<Vec<f32>>>>,
     /// Created after the first group was encoded (encoders may finalise their codec config then).
     mux: Option<Mp4Writer<Out>>,
     /// MXF exports write through this instead of `mux`.
@@ -264,6 +278,18 @@ fn pick_encoder(
     Err(first_failure.unwrap_or_else(|| ExportError::Unsupported(format!("{} encoder not available yet", format.label()))))
 }
 
+/// The audio encoder of an export (`None`: PCM, or no audio).
+fn make_aenc(audio: Option<&AudioOut>, settings: &ExportSettings) -> Result<Option<Box<dyn AudioEncoder>>> {
+    Ok(match (audio, settings.audio_codec()) {
+        (Some(a), AudioCodec::Aac) => {
+            let found = audio_factories().read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|f| f(settings.format, a.sr, a.channels as u32, settings));
+            Some(found.ok_or_else(|| ExportError::Unsupported("AAC encoder not available".into()))??)
+        }
+        (Some(a), AudioCodec::Flac) => Some(Box::new(crate::FlacAudio::new(a.sr, a.channels as u32, settings)?)),
+        _ => None,
+    })
+}
+
 impl Exporter {
     /// Set up an export (encoder, output size, colour signalling); sets `progress.total`.
     pub fn new(project: Arc<Project>, seq: ItemId, settings: &ExportSettings, progress: &Progress) -> Result<Self> {
@@ -310,15 +336,7 @@ impl Exporter {
         }
         let brand = if settings.format.is_mp4_with(settings.multiplexer) { Brand::Mp4 } else { Brand::Mov };
         let audio = if settings.has_audio() { Some(AudioOut::new(project.clone(), seq, &settings, range)?) } else { None };
-        let aenc: Option<Box<dyn AudioEncoder>> = match (&audio, settings.audio_codec()) {
-            (Some(a), AudioCodec::Aac) => {
-                let found =
-                    audio_factories().read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|f| f(settings.format, a.sr, a.channels as u32, &settings));
-                Some(found.ok_or_else(|| ExportError::Unsupported("AAC encoder not available".into()))??)
-            }
-            (Some(a), AudioCodec::Flac) => Some(Box::new(crate::FlacAudio::new(a.sr, a.channels as u32, &settings)?)),
-            _ => None,
-        };
+        let aenc = make_aenc(audio.as_ref(), &settings)?;
         let measured = !settings.effects.loudness.enabled || audio.is_none();
         Ok(Self {
             pipe,
@@ -338,6 +356,7 @@ impl Exporter {
             first_pass: two_pass,
             warnings,
             queued: Vec::new(),
+            held_audio: Vec::new(),
             mux: None,
             mxf: None,
             seq,
@@ -373,6 +392,12 @@ impl Exporter {
     #[cfg(test)]
     pub(crate) fn set_budget(&mut self, bytes: u64) {
         self.budget = bytes;
+    }
+
+    /// Encode with `venc` instead of the encoder the settings chose.
+    #[cfg(test)]
+    pub(crate) fn set_encoder(&mut self, venc: Box<dyn VideoEncoder>) {
+        self.venc = venc;
     }
 
     /// Whether steps overlap rendering with encoding now: switched on, a pool with more than one
@@ -494,6 +519,53 @@ impl Exporter {
         Ok(())
     }
 
+    /// Whether the video encoder can do `work` now. A hardware encoder that stopped working is
+    /// replaced by the software one and the export starts over (`None`).
+    fn encoder_ready(&mut self, work: EncoderWork, progress: &Progress) -> Result<Option<bool>> {
+        match self.venc.ready(work) {
+            Ok(ready) => Ok(Some(ready)),
+            Err(e) if self.venc.hardware().is_some() && self.settings.output_file.is_none() => {
+                self.restart_in_software(&e, progress)?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Start the export over with the software encoder: what was written so far holds the lost
+    /// encoder's stream, which another encoder can't continue.
+    fn restart_in_software(&mut self, why: &ExportError, progress: &Progress) -> Result<()> {
+        let name = self.venc.hardware().unwrap_or("hardware");
+        let warning = format!("The {name} encoder stopped working ({why}); the software encoder made this file.");
+        log::warn!("{warning}");
+        self.settings.hardware_encoding = HardwareEncoding::Off;
+        self.venc = make_venc(&self.settings, self.pipe.w, self.pipe.h, self.pipe.rate)?.0;
+        if self.audio.is_some() {
+            let range = export_range(&self.project, self.seq, &self.settings)?;
+            self.audio = Some(AudioOut::new(self.project.clone(), self.seq, &self.settings, range)?);
+            self.aenc = make_aenc(self.audio.as_ref(), &self.settings)?;
+        }
+        self.measured = !self.settings.effects.loudness.enabled || self.audio.is_none();
+        self.warnings.push(warning);
+        self.ahead = None;
+        self.queued.clear();
+        self.held_audio.clear();
+        self.mux = None;
+        self.mxf = None;
+        self.at = None;
+        progress.done.fetch_sub(u64::try_from(self.next - self.f0).unwrap_or(0), Ordering::Relaxed);
+        self.next = self.f0;
+        Ok(())
+    }
+
+    /// Create the container writer if there is none yet.
+    fn open_file(&mut self) -> Result<()> {
+        if self.mux.is_none() && self.mxf.is_none() {
+            self.open_mux()?;
+        }
+        Ok(())
+    }
+
     /// Render, encode and mux the next batch (or finish the file).
     pub fn step(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
         if progress.cancel.load(Ordering::Relaxed) {
@@ -518,6 +590,13 @@ impl Exporter {
             }
             return Ok(Step::Progress);
         }
+        // asked before anything is rendered or any audio is mixed, so waiting costs nothing
+        let work = if self.next < self.f1 { EncoderWork::Picture } else { EncoderWork::Flush };
+        match self.encoder_ready(work, progress)? {
+            Some(true) => {}
+            Some(false) => return Ok(Step::Pending),
+            None => return Ok(Step::Progress),
+        }
         if self.next < self.f1 {
             return self.step_batch(sources, progress);
         }
@@ -538,12 +617,13 @@ impl Exporter {
         if filmcraft_media::pending::take() {
             return Ok(Step::Pending);
         }
-        if self.mux.is_none() && self.mxf.is_none() {
-            self.open_mux()?;
-        }
+        self.open_file()?;
         let mut tail = std::mem::take(&mut self.queued);
         tail.extend(self.venc.flush()?);
         self.write_video(tail)?;
+        for held in std::mem::take(&mut self.held_audio) {
+            self.write_audio(held)?;
+        }
         self.write_audio(mixed)?;
         if let (Some(at), Some(a)) = (self.at, self.aenc.as_mut()) {
             let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
@@ -680,15 +760,23 @@ impl Exporter {
             let packets = timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), fi))?;
             self.queued.extend(packets);
             if cuts.contains(&(fi + 1)) {
+                self.held_audio.push(mixed.next().flatten());
+                // Not described yet: the group waits for the next one. An encoder that failed is
+                // dealt with by the next step.
+                if self.mux.is_none() && self.mxf.is_none() && !self.venc.ready(EncoderWork::SampleEntry).unwrap_or(false) {
+                    continue;
+                }
                 timed(Stage::Mux, || -> Result<()> {
-                    if self.mux.is_none() && self.mxf.is_none() {
-                        self.open_mux()?;
-                    }
+                    self.open_file()?;
                     let packets = std::mem::take(&mut self.queued);
                     self.write_video(packets)
                 })?;
-                let pcm = mixed.next().flatten();
-                timed(Stage::Audio, || self.write_audio(pcm))?;
+                timed(Stage::Audio, || -> Result<()> {
+                    for pcm in std::mem::take(&mut self.held_audio) {
+                        self.write_audio(pcm)?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(Encoded::Done)

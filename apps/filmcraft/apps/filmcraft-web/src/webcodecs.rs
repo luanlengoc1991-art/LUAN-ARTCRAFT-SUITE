@@ -1,4 +1,5 @@
-//! WebCodecs (hardware) video decoding for MP4/MOV, with our own decoders as the fallback.
+//! WebCodecs (hardware) video decoding for MP4/MOV, with our own decoders as the fallback. H.264
+//! encoding for export is in [`encode`].
 //!
 //! WebCodecs decodes asynchronously, and our [`VideoDecoder`] trait is synchronous, so the
 //! WebCodecs path plugs in one level up, as a media source: [`reader_opener`] (registered ahead of
@@ -15,7 +16,7 @@
 //! - Native YUV planes feed the desktop frame/compositor contract. Unsupported browser formats or geometry use Canvas RGBA.
 //! - Any decoder error or unsupported configuration switches the source to our decoder.
 //!
-//! `?nowebcodecs` disables it. Support is probed at start-up with `VideoDecoder.isConfigSupported`.
+//! `?nowebcodecs` disables decoding and encoding. Support is probed at start-up with `VideoDecoder.isConfigSupported`.
 //!
 //! [`VideoDecoder`]: filmcraft_codecs::VideoDecoder
 
@@ -33,6 +34,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+mod encode;
 mod pixels;
 
 #[derive(Default)]
@@ -161,11 +163,23 @@ pub fn codec_string(c: &CodecConfig, fourcc: &str) -> Option<(&'static str, Stri
 
 /// Probe which codec families the browser decodes (sets `filmcraft.info().webcodecs`).
 pub async fn probe() {
+    probe_decoder().await;
+    // `?nowebcodecs` turns both off
+    if !disabled() {
+        encode::probe().await;
+    }
+}
+
+fn disabled() -> bool {
+    web_sys::window().and_then(|w| w.location().search().ok()).is_some_and(|s| s.contains("nowebcodecs"))
+}
+
+async fn probe_decoder() {
     let Some(vd) = ctor("VideoDecoder") else {
         crate::set_info("webcodecs", json!(false));
         return;
     };
-    if web_sys::window().and_then(|w| w.location().search().ok()).is_some_and(|s| s.contains("nowebcodecs")) {
+    if disabled() {
         crate::set_info("webcodecs", json!("disabled"));
         return;
     }
@@ -183,8 +197,10 @@ pub async fn probe() {
     SUPPORTED.with(|s| *s.borrow_mut() = ok);
 }
 
-/// Register the WebCodecs opener (when the browser decodes anything).
+/// Register the WebCodecs opener (when the browser decodes anything) and encoder (when it encodes
+/// in hardware).
 pub fn install() {
+    encode::install();
     if SUPPORTED.with(|s| !s.borrow().is_empty()) {
         filmcraft_codecs::register_reader_opener(reader_opener);
     }
@@ -205,7 +221,7 @@ pub fn stats() -> serde_json::Value {
         let s = s.borrow();
         json!({"nativeFrames":s.native,"canvasFrames":s.canvas,"closedFrames":s.closed,"staleFrames":s.stale,"nativeBytes":s.bytes,"nativeMs":s.native_ms,"canvasMs":s.canvas_ms,"canvasReasons":s.reasons})
     });
-    json!({"sources": SOURCES.with(Cell::get), "framesDecoded": DECODED.with(Cell::get), "fallbacks": FALLBACKS.with(Cell::get), "sessions": sessions,"transfers":transfers})
+    json!({"sources": SOURCES.with(Cell::get), "framesDecoded": DECODED.with(Cell::get), "fallbacks": FALLBACKS.with(Cell::get), "sessions": sessions,"transfers":transfers,"encoder":encode::stats()})
 }
 
 /// A [`SharedReader`] as the demuxer's byte source.

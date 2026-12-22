@@ -2,7 +2,7 @@
 
 FilmCraft in the browser (wasm32): the engine and egui UI on eframe's web runner, with browser
 implementations of the host services (Blob media reads, downloads, OPFS auto-save and recovery,
-WebAudio output, WebCodecs decoding) and the `window.filmcraft` agent API.
+WebAudio output, WebCodecs decoding and H.264 encoding) and the `window.filmcraft` agent API.
 
 Build with `cargo xtask web [--serve PORT]`. Toolchain, architecture and the API: [docs/web.md](../../docs/web.md).
 
