@@ -414,7 +414,11 @@ impl VideoEncoder for WebEncoder {
     fn sample_entry(&self) -> SampleEntry {
         let config = self.with(|s| s.arrived.borrow().config.clone()).flatten().unwrap_or_default();
         // `config()` refuses sizes over u16
-        SampleEntry::avc(config, self.w as u16, self.h as u16)
+        let mut e = SampleEntry::avc(config, self.w as u16, self.h as u16);
+        // browsers leave the colour out of the stream, and a player that has to guess may take
+        // BT.601 and show other colours: the file says it (`config()` takes this signal only)
+        ColorSignal::default().apply_to(&mut e, false);
+        e
     }
 
     fn timescale(&self) -> u32 {
